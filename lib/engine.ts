@@ -8,6 +8,8 @@ export interface Seat {
   playerId: string; username: string; cards: Card[];
   seen: boolean; packed: boolean; allIn: boolean; left: boolean;
   contribution: number;
+  /** Sat out of the current round (e.g. balance below boot on auto-start). */
+  sittingOut?: boolean;
   isBot?: boolean;
   /** A bot's table stack, persisted inside the room state (bots have no account). */
   botCoins?: number;
@@ -28,6 +30,10 @@ export interface RoomState {
   feed?: FeedItem[];
   feedSeq?: number;
   lastActionAt?: number;
+  /** When the last round settled; drives the auto-next-round timer. */
+  roundEndedAt?: number | null;
+  /** Winning hand name at showdown (null when everyone else packed). */
+  winnerHand?: string | null;
 }
 export interface Tx { playerId: string; amount: number; reason: string }
 export type Balances = Map<string, number>;
@@ -42,7 +48,10 @@ export function normalizeRoom(state: RoomState): RoomState {
   state.feed ??= [];
   state.feedSeq ??= state.feed.length;
   state.lastActionAt ??= 0;
+  state.roundEndedAt ??= null;
+  state.winnerHand ??= null;
   for (const s of state.seats) {
+    s.sittingOut ??= false;
     s.isBot ??= s.playerId.startsWith("bot:");
     if (s.isBot) s.botCoins ??= CONFIG.botStack;
   }
@@ -68,11 +77,11 @@ export function newRoom(code: string, maxPlayers: number, isPublic: boolean, hos
     round: 0, turnDeadline: null, winnerIds: [], revealedIds: [],
     message: "Waiting for players to join.", version: 1,
     mode: opts.mode ?? "multiplayer", nextBoot: null, locked: false,
-    feed: [], feedSeq: 0, lastActionAt: Date.now(),
+    feed: [], feedSeq: 0, lastActionAt: Date.now(), roundEndedAt: null, winnerHand: null,
   };
 }
 function emptySeat(playerId: string, username: string): Seat {
-  return { playerId, username, cards: [], seen: false, packed: false, allIn: false, left: false, contribution: 0, isBot: false };
+  return { playerId, username, cards: [], seen: false, packed: false, allIn: false, left: false, contribution: 0, sittingOut: false, isBot: false };
 }
 export function makeBotSeat(state: RoomState): Seat {
   const used = new Set(state.seats.filter((s) => !s.left).map((s) => s.username));
@@ -89,7 +98,7 @@ export function joinRoom(state: RoomState, playerId: string, username: string): 
   if (state.status === "playing") throw new GameError("This game has already started.");
   if (state.seats.filter((s) => !s.left).length >= state.maxPlayers) throw new GameError("This room is full.");
   const existing = state.seats.find((s) => s.playerId === playerId);
-  if (existing) { existing.left = false; existing.username = username; }
+  if (existing) { existing.left = false; existing.sittingOut = false; existing.username = username; }
   else state.seats.push(emptySeat(playerId, username));
   pushFeed(state, `${username} joined the table.`);
 }
@@ -112,6 +121,54 @@ function setDeadline(state: RoomState): void {
   state.turnDeadline = Date.now() + CONFIG.turnSeconds * 1000;
 }
 
+/** Bots always come back with a fresh stack so a bot table never stalls. */
+function refillBots(seated: Seat[], balances: Balances, txs: Tx[]): void {
+  for (const s of seated) {
+    if (s.isBot && (balances.get(s.playerId) ?? 0) < CONFIG.botStack) {
+      const topUp = CONFIG.botStack - (balances.get(s.playerId) ?? 0);
+      balances.set(s.playerId, CONFIG.botStack);
+      txs.push({ playerId: s.playerId, amount: topUp, reason: "bot_refill" });
+    }
+  }
+}
+
+/** Deal a fresh round to `participants`; other seated players sit out. */
+function dealRound(state: RoomState, balances: Balances, txs: Tx[], participants: Seat[]): void {
+  if (state.nextBoot) { state.boot = state.nextBoot; state.nextBoot = null; }
+  refillBots(state.seats.filter((s) => !s.left), balances, txs);
+  // Rotate the dealer to the next participant (dealerIndex indexes state.seats).
+  const participantIds = new Set(participants.map((s) => s.playerId));
+  if (state.round > 0) {
+    for (let step = 1; step <= state.seats.length; step++) {
+      const idx = (state.dealerIndex + step) % state.seats.length;
+      if (participantIds.has(state.seats[idx].playerId)) { state.dealerIndex = idx; break; }
+    }
+  } else if (!participantIds.has(state.seats[state.dealerIndex]?.playerId)) {
+    state.dealerIndex = state.seats.findIndex((s) => participantIds.has(s.playerId));
+  }
+  state.round += 1;
+  state.pot = 0; state.lastPot = 0; state.currentChaal = state.boot * 2;
+  state.winnerIds = []; state.revealedIds = [];
+  state.roundEndedAt = null; state.winnerHand = null;
+  const deck = shuffleDeck(buildDeck(), (max) => randomInt(max));
+  let dealt = 0;
+  for (const seat of state.seats) {
+    seat.seen = false; seat.allIn = false; seat.contribution = 0;
+    if (participantIds.has(seat.playerId)) {
+      seat.cards = deck.slice(dealt * 3, dealt * 3 + 3); dealt += 1;
+      seat.packed = false; seat.sittingOut = false;
+    } else {
+      seat.cards = []; seat.packed = true; seat.sittingOut = !seat.left;
+    }
+  }
+  for (const seat of participants) deduct(state, balances, txs, seat, state.boot, "boot");
+  state.status = "playing";
+  state.turnIndex = (state.dealerIndex + 1) % state.seats.length;
+  skipToActionable(state, balances, txs);
+  if (state.status === "playing") setDeadline(state);
+  pushFeed(state, `Round ${state.round} started. Boot ${state.boot} collected from everyone.`);
+}
+
 export function startRound(state: RoomState, balances: Balances, txs: Tx[], byPlayerId: string): void {
   normalizeRoom(state);
   if (state.status === "playing") throw new GameError("A round is already in progress.");
@@ -120,41 +177,41 @@ export function startRound(state: RoomState, balances: Balances, txs: Tx[], byPl
   const seated = state.seats.filter((s) => !s.left);
   if (seated.length < state.maxPlayers)
     throw new GameError(`Waiting for players: ${seated.length}/${state.maxPlayers} seated. The game starts only when the table is full.`);
-  if (state.nextBoot) { state.boot = state.nextBoot; state.nextBoot = null; }
-  // Bots always come back with a fresh stack so a bot table never stalls.
-  for (const s of seated) {
-    if (s.isBot && (balances.get(s.playerId) ?? 0) < CONFIG.botStack) {
-      const topUp = CONFIG.botStack - (balances.get(s.playerId) ?? 0);
-      balances.set(s.playerId, CONFIG.botStack);
-      txs.push({ playerId: s.playerId, amount: topUp, reason: "bot_refill" });
-    }
-  }
+  const boot = state.nextBoot ?? state.boot;
+  refillBots(seated, balances, txs);
   for (const s of seated)
-    if ((balances.get(s.playerId) ?? 0) < state.boot)
-      throw new GameError(`${s.username} does not have enough coins for the ${state.boot} boot. The admin can assign coins from the admin panel.`);
-  // Rotate the dealer to the next seated player (dealerIndex indexes state.seats).
-  if (state.round > 0) {
-    for (let step = 1; step <= state.seats.length; step++) {
-      const idx = (state.dealerIndex + step) % state.seats.length;
-      if (!state.seats[idx].left) { state.dealerIndex = idx; break; }
-    }
-  } else if (state.seats[state.dealerIndex]?.left) {
-    state.dealerIndex = state.seats.findIndex((s) => !s.left);
+    if ((balances.get(s.playerId) ?? 0) < boot)
+      throw new GameError(`${s.username} does not have enough coins for the ${boot} boot. The admin can assign coins from the admin panel.`);
+  dealRound(state, balances, txs, seated);
+}
+
+/**
+ * Auto-start the next round a few seconds after the previous one settled,
+ * repeating until players leave. Called on every room poll/action; the
+ * caller holds the room row lock, and the status flip to "playing" makes
+ * concurrent polls idempotent (no double deal / double boot).
+ * Players below the boot sit out; with fewer than 2 eligible players the
+ * room stays "finished" (winner banner + admin panel still available) and
+ * retries on the next poll, e.g. after an admin coin grant.
+ */
+export function tickAutoNextRound(state: RoomState, balances: Balances, txs: Tx[],
+  now: number = Date.now()): boolean {
+  normalizeRoom(state);
+  if (state.status !== "finished" || !state.roundEndedAt) return false;
+  if (now < state.roundEndedAt + CONFIG.autoNextRoundDelayMs) return false;
+  const boot = state.nextBoot ?? state.boot;
+  const seated = state.seats.filter((s) => !s.left);
+  refillBots(seated, balances, txs);
+  const eligible = seated.filter((s) => (balances.get(s.playerId) ?? 0) >= boot);
+  if (eligible.length < 2) {
+    const msg = eligible.length === 0
+      ? "Not enough coins to start the next round. The admin can assign coins from the admin panel."
+      : `Waiting for another player with at least ${boot} coins to start the next round. The admin can assign coins.`;
+    if (state.message !== msg) { state.message = msg; state.lastActionAt = now; }
+    return false;
   }
-  state.round += 1;
-  state.pot = 0; state.lastPot = 0; state.currentChaal = state.boot * 2;
-  state.winnerIds = []; state.revealedIds = [];
-  const deck = shuffleDeck(buildDeck(), (max) => randomInt(max));
-  seated.forEach((seat, i) => {
-    seat.cards = deck.slice(i * 3, i * 3 + 3);
-    seat.seen = false; seat.packed = false; seat.allIn = false; seat.contribution = 0;
-  });
-  for (const seat of seated) deduct(state, balances, txs, seat, state.boot, "boot");
-  state.status = "playing";
-  state.turnIndex = (state.dealerIndex + 1) % state.seats.length;
-  skipToActionable(state, balances, txs);
-  if (state.status === "playing") setDeadline(state);
-  pushFeed(state, `Round ${state.round} started. Boot ${state.boot} collected from everyone.`);
+  dealRound(state, balances, txs, eligible);
+  return true;
 }
 
 function settleShowdown(state: RoomState, balances: Balances, txs: Tx[], contenders: Seat[]): void {
@@ -167,6 +224,8 @@ function settleShowdown(state: RoomState, balances: Balances, txs: Tx[], contend
     txs.push({ playerId: w.playerId, amount: shares[i], reason: "pot_win" });
   });
   state.winnerIds = winners.map((w) => w.playerId);
+  state.winnerHand = evaluateHand(best.cards).name;
+  state.roundEndedAt = Date.now();
   state.revealedIds = contenders.map((s) => s.playerId);
   state.lastPot = state.pot; state.pot = 0;
   state.status = "finished"; state.turnDeadline = null;
@@ -180,6 +239,7 @@ function settleLastStanding(state: RoomState, balances: Balances, txs: Tx[]): bo
   balances.set(w.playerId, (balances.get(w.playerId) ?? 0) + state.pot);
   txs.push({ playerId: w.playerId, amount: state.pot, reason: "pot_win" });
   state.winnerIds = [w.playerId]; state.revealedIds = [];
+  state.winnerHand = null; state.roundEndedAt = Date.now();
   state.lastPot = state.pot; state.pot = 0;
   state.status = "finished"; state.turnDeadline = null;
   pushFeed(state, `${w.username} wins ${state.lastPot} coins — everyone else packed.`);
@@ -442,9 +502,10 @@ export function applyAdminAction(state: RoomState, balances: Balances, txs: Tx[]
       }
       state.pot = 0; state.lastPot = 0; state.status = "waiting";
       state.winnerIds = []; state.revealedIds = []; state.turnDeadline = null;
+      state.roundEndedAt = null; state.winnerHand = null;
       state.currentChaal = (state.nextBoot ?? state.boot) * 2;
       for (const s of state.seats) {
-        s.cards = []; s.seen = false; s.packed = false; s.allIn = false; s.contribution = 0;
+        s.cards = []; s.seen = false; s.packed = false; s.allIn = false; s.contribution = 0; s.sittingOut = false;
       }
       break;
     }
@@ -493,7 +554,11 @@ export function publicView(state: RoomState, viewerId: string, balances: Balance
     isAdmin: viewerId === state.hostId,
     currentChaal: state.currentChaal, round: state.round, turnDeadline: state.turnDeadline,
     dealerIndex: state.dealerIndex, turnIndex: state.turnIndex,
-    winnerIds: state.winnerIds, message: state.message, version: state.version,
+    winnerIds: state.winnerIds, winnerHand: state.winnerHand ?? null,
+    roundEndedAt: state.roundEndedAt ?? null,
+    nextRoundAt: state.status === "finished" && state.roundEndedAt
+      ? state.roundEndedAt + CONFIG.autoNextRoundDelayMs : null,
+    message: state.message, version: state.version,
     feed: state.feed ?? [],
     serverNow: Date.now(),
     seats: state.seats.filter((s) => !s.left || state.status === "playing").map((s) => {
@@ -502,13 +567,16 @@ export function publicView(state: RoomState, viewerId: string, balances: Balance
       return {
         playerId: s.playerId, username: s.username,
         coins: balances.get(s.playerId) ?? (s.isBot ? (s.botCoins ?? CONFIG.botStack) : 0),
-        seen: s.seen, packed: s.packed, allIn: s.allIn, left: s.left, contribution: s.contribution,
+        seen: s.seen, packed: s.packed, allIn: s.allIn, left: s.left,
+        sittingOut: Boolean(s.sittingOut), contribution: s.contribution,
         isBot: Boolean(s.isBot), isAdmin: s.playerId === state.hostId,
         isDealer: state.seats[state.dealerIndex]?.playerId === s.playerId,
         isTurn: state.status === "playing" && state.seats[state.turnIndex]?.playerId === s.playerId,
         handName: (isViewer && s.seen && s.cards.length === 3) || revealed
           ? (s.cards.length === 3 ? evaluateHand(s.cards).name : null) : null,
-        cards: isViewer || revealed ? s.cards : s.cards.map(() => null),
+        // Own card faces are withheld by the server until the player has
+        // seen them, so a blind player's client never receives the faces.
+        cards: revealed || (isViewer && s.seen) ? s.cards : s.cards.map(() => null),
       };
     }),
   };

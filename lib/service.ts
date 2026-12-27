@@ -1,7 +1,7 @@
 import { randomInt } from "node:crypto";
 import { store, type Player } from "./store.ts";
 import {
-  newRoom, joinRoom, applyAction, applyAdminAction, tick, tickBots, makeBotSeat,
+  newRoom, joinRoom, applyAction, applyAdminAction, tick, tickBots, tickAutoNextRound, makeBotSeat,
   publicView, GameError, type ActionType, type AdminActionType, type AdminPayload, type RoomState,
 } from "./engine.ts";
 import { CONFIG } from "./config.ts";
@@ -66,6 +66,7 @@ export async function getRoomView(player: Player, code: string) {
   const out = await store.withRoom(clean, null, (state, balances, txs) => {
     tick(state, balances, txs);
     tickBots(state, balances, txs);
+    tickAutoNextRound(state, balances, txs);
     return { state, balances };
   });
   if (!out) throw new GameError("Room not found.");
@@ -90,6 +91,9 @@ export async function roomAction(player: Player, code: string, actionId: string,
     tick(state, balances, txs);
     if (isAdminAction) applyAdminAction(state, balances, txs, player.id, type as AdminActionType, payload);
     else applyAction(state, balances, txs, player.id, type as ActionType);
+    // e.g. an admin grant to a broke player can unblock the auto next round;
+    // a leave is applied first so the leaver is not dealt in.
+    tickAutoNextRound(state, balances, txs);
     return state;
   });
   if (!out) throw new GameError("Room not found.");

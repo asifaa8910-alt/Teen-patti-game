@@ -4,14 +4,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 type CardT = { rank: number; suit: string } | null;
 interface Seat {
   playerId: string; username: string; coins: number; seen: boolean; packed: boolean;
-  allIn: boolean; left: boolean; contribution: number; isDealer: boolean; isTurn: boolean;
+  allIn: boolean; left: boolean; sittingOut?: boolean; contribution: number; isDealer: boolean; isTurn: boolean;
   isBot: boolean; isAdmin: boolean; handName: string | null; cards: CardT[];
 }
 interface Room {
   code: string; maxPlayers: number; isPublic: boolean; hostId: string; status: string;
   pot: number; lastPot: number; boot: number; nextBoot: number | null; locked: boolean;
   mode: string; isAdmin: boolean; currentChaal: number; round: number;
-  turnDeadline: number | null; winnerIds: string[]; message: string; version: number;
+  turnDeadline: number | null; winnerIds: string[]; winnerHand?: string | null;
+  roundEndedAt?: number | null; nextRoundAt?: number | null;
+  message: string; version: number;
   feed: { id: number; text: string; at: number }[];
   serverNow: number; seats: Seat[];
 }
@@ -268,9 +270,10 @@ export default function Home() {
     );
   }
 
+  const inGame = phase === "table" && room && room.status !== "waiting";
   return (
-    <div className="wrap">
-      <nav className="navbar">
+    <div className={`wrap ${inGame ? "wrap-game" : ""}`}>
+      {!inGame && (<nav className="navbar">
         <button className="logo-mini" onClick={() => { if (me && phase !== "table") setPhase("home"); }} aria-label="Teen Patti home">
           <span className="logo-mini-cards">♠</span> Teen Patti
         </button>
@@ -301,7 +304,7 @@ export default function Home() {
             <button className="btn ghost small" onClick={() => setShowRules(true)}>Rules</button>
           )}
         </div>
-      </nav>
+      </nav>)}
 
       {error && <div className="error">{error}</div>}
       {notice && phase !== "table" && <div className="notice">{notice}</div>}
@@ -373,7 +376,7 @@ export default function Home() {
           {playTab === "bots" ? (
             <div className="card-panel play-panel bots-panel">
               <h3>🤖 Play vs Bots</h3>
-              <p className="muted">Instant practice table. Bots play blind, chaal, raise, pack and show — your coins won or lost are saved.</p>
+              <p className="muted compact-note">Instant practice table — coins won or lost are saved.</p>
               <label>Number of bots</label>
               <div className="mode-row">
                 {[1, 2, 3].map((n) => (
@@ -412,7 +415,7 @@ export default function Home() {
                   <button key={b} className={`mode ${boot === b ? "active" : ""}`} onClick={() => setBoot(b)}>{b}</button>
                 ))}
               </div>
-              <p className="muted">You are the table admin: assign coins, add bots, kick players and control the table.</p>
+              <p className="muted compact-note">You are the admin: assign coins &amp; control the table.</p>
               <button className="btn big-btn" disabled={busy} onClick={createRoom}>Create room</button>
               <hr className="sep" />
               <label>Join with a room code</label>
@@ -539,45 +542,33 @@ function SkeletonRows() {
 const POT_LIMIT = 20000; // mirrors lib/config.ts
 const MAX_BET = 1600; // seen-chaal cap, mirrors lib/config.ts maxChaal
 
-function HostFigure() {
-  // Tasteful CSS/SVG host silhouette behind the table (our own artwork).
-  return (
-    <div className="host-figure" aria-hidden="true">
-      <svg viewBox="0 0 120 150" width="100%" height="100%">
-        <ellipse cx="60" cy="34" rx="21" ry="25" fill="#2b1a22" />
-        <path d="M38 30 Q60 -6 82 30 Q86 74 76 88 L44 88 Q34 74 38 30Z" fill="#3a2230" />
-        <circle cx="60" cy="38" r="15" fill="#e8b48c" />
-        <path d="M45 30 Q60 14 75 30 Q72 18 60 17 Q48 18 45 30Z" fill="#2b1a22" />
-        <path d="M30 150 Q34 96 52 86 L60 104 L68 86 Q86 96 90 150Z" fill="#0e5a63" />
-        <path d="M52 86 L60 104 L68 86 L60 92Z" fill="#e8b48c" />
-        <path d="M36 118 Q48 132 58 134" stroke="#e8b48c" strokeWidth="7" fill="none" strokeLinecap="round" />
-        <path d="M84 118 Q72 132 62 134" stroke="#e8b48c" strokeWidth="7" fill="none" strokeLinecap="round" />
-      </svg>
-      <span className="host-badge">★ HOST</span>
-    </div>
-  );
-}
-
 function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimistic, onRules }: any) {
   const [showAdmin, setShowAdmin] = useState(false);
-  const [showFeed, setShowFeed] = useState(false);
   const mySeat: Seat | undefined = room.seats.find((s: Seat) => s.playerId === me.id);
   const seated = room.seats.filter((s: Seat) => !s.left);
   const activeCount = room.seats.filter((s: Seat) => !s.packed && !s.left).length;
   const mySeen = Boolean(mySeat?.seen || optimistic?.seen);
   const myPacked = Boolean(mySeat?.packed || optimistic?.packed);
-  const myTurn = room.status === "playing" && mySeat?.isTurn && !myPacked;
+  const myTurn = room.status === "playing" && mySeat?.isTurn && !myPacked && !mySeat?.sittingOut;
   const chaal = room.currentChaal;
   const myAmount = mySeen ? chaal : Math.ceil(chaal / 2);
+  const raised = Math.min(chaal * 2, MAX_BET);
+  const raiseAmount = mySeen ? raised : Math.ceil(raised / 2);
+  const skew = Date.now() - room.serverNow;
   const secondsLeft = room.turnDeadline
-    ? Math.max(0, Math.ceil((room.turnDeadline - (now - (Date.now() - room.serverNow))) / 1000)) : null;
+    ? Math.max(0, Math.ceil((room.turnDeadline - (now - skew)) / 1000)) : null;
+  const nextRoundIn = room.nextRoundAt
+    ? Math.max(0, Math.ceil((room.nextRoundAt - (now - skew)) / 1000)) : null;
   const full = seated.length >= room.maxPlayers;
   const isAdmin = room.isAdmin;
   const potAmount = room.status === "finished" ? room.lastPot : room.pot;
+  const winners: Seat[] = room.seats.filter((s: Seat) => room.winnerIds.includes(s.playerId));
+  const winnerCards = winners.flatMap((w) => w.cards.filter(Boolean) as { rank: number; suit: string }[]);
 
-  // Opponents (and empty seats) arranged around the oval; I sit bottom-centre.
-  const opponents = room.seats.filter((s: Seat) => s.playerId !== me.id);
-  const emptyCount = Math.max(0, room.maxPlayers - seated.length);
+  // Opponents around the oval; I sit bottom-centre. Empty seats only show
+  // in the waiting room — during a round they are unnecessary clutter.
+  const opponents = room.seats.filter((s: Seat) => s.playerId !== me.id && !s.left);
+  const emptyCount = room.status === "waiting" ? Math.max(0, room.maxPlayers - seated.length) : 0;
   const slots: (Seat | null)[] = [...opponents, ...Array.from({ length: emptyCount }, () => null)];
   const slotPos = (i: number, total: number) => {
     if (total <= 1) return "pos-top";
@@ -589,20 +580,20 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
     const seen = isMe ? mySeen : seat.seen;
     const packed = isMe ? myPacked : seat.packed;
     const winner = room.winnerIds.includes(seat.playerId);
-    const showCards = seat.cards.length > 0 && room.status !== "waiting";
+    const showCards = seat.cards.length > 0 && room.status !== "waiting" && !seat.sittingOut;
     return (
       <div key={seat.playerId}
         className={`arena-seat ${posClass} ${isMe ? "me" : ""} ${seat.isTurn && room.status === "playing" ? "turn" : ""} ${winner ? "winner" : ""} ${packed ? "packed" : ""}`}>
-        {winner && <div className="crown">👑</div>}
         <div className="seat-top">
           <div className="avatar-wrap">
             <div className={`avatar ${seat.isBot ? "bot" : ""}`}>
               {seat.isBot ? "🤖" : seat.username.slice(0, 1).toUpperCase()}
             </div>
-            {room.status === "playing" && !packed && !seat.left && (
+            {room.status === "playing" && !packed && !seat.left && !seat.sittingOut && (
               <span className={`state-pill ${seen ? "seen" : "blind"}`}>{seen ? "Seen" : "Blind"}</span>
             )}
-            {packed && !seat.left && room.status === "playing" && <span className="state-pill packed-pill">Packed</span>}
+            {seat.sittingOut && room.status === "playing" && <span className="state-pill packed-pill">Sitting out</span>}
+            {packed && !seat.sittingOut && !seat.left && room.status === "playing" && <span className="state-pill packed-pill">Packed</span>}
             {seat.isDealer && room.status !== "waiting" && <span className="dealer-badge" title="Dealer">D</span>}
             {seat.isAdmin && <span className="admin-star" title="Table admin">★</span>}
           </div>
@@ -611,32 +602,35 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
               key={`${room.round}-${seat.playerId}-${isMe && seen ? "seen" : "blind"}`}>
               {seat.cards.map((c: CardT, i: number) => (
                 <div key={`${room.round}-${i}`} className={`fan-slot f${i}`}>
-                  <PlayingCard card={c} faceDown={!c} small={isMe} delay={i * 0.09} />
+                  {/* Own cards stay face-down until See Cards; the server also
+                      withholds the faces from a blind player's client. */}
+                  <PlayingCard card={c} faceDown={!c || (isMe && !seen)} small={isMe} delay={i * 0.09} />
                 </div>
               ))}
             </div>
           )}
         </div>
         <div className="name-plate">
-          <div className="plate-name">{seat.username}{isMe ? " (you)" : ""}{seat.isBot ? " · Bot" : ""}</div>
-          <div className="plate-coins">
+          <span className="plate-name">{seat.username}{isMe ? " (you)" : ""}</span>
+          <span className="plate-coins">
             {seat.contribution > 0 && room.status !== "waiting" && !seen && (
               <span className="blind-badge" title="Blind bet">B</span>
             )}
-            🪙 {fmt(seat.coins)}
+            🪙{fmt(seat.coins)}
             {seat.contribution > 0 && room.status !== "waiting" && (
-              <span className="plate-bet"> · bet {fmt(seat.contribution)}</span>
+              <span className="plate-bet"> ·{fmt(seat.contribution)}</span>
             )}
+          </span>
+        </div>
+        {(seat.isTurn && room.status === "playing") || seat.handName || (seat.allIn && !packed && room.status === "playing") ? (
+          <div className="seat-badges">
+            {seat.allIn && !packed && room.status === "playing" && <span className="badge">All-in</span>}
+            {seat.isTurn && room.status === "playing" && (
+              <span className="badge turn-badge">{isMe ? "Your turn" : "Playing"}{secondsLeft !== null ? ` ${secondsLeft}s` : ""}</span>
+            )}
+            {seat.handName && <span className="badge hand-badge">{seat.handName}</span>}
           </div>
-        </div>
-        <div className="seat-badges">
-          {seat.left && <span className="badge">Left</span>}
-          {seat.allIn && !packed && room.status === "playing" && <span className="badge">All-in</span>}
-          {seat.isTurn && room.status === "playing" && (
-            <span className="badge turn-badge">{isMe ? "Your turn" : "Playing"}{secondsLeft !== null ? ` · ${secondsLeft}s` : ""}</span>
-          )}
-          {seat.handName && <span className="badge hand-badge">{seat.handName}</span>}
-        </div>
+        ) : null}
       </div>
     );
   };
@@ -645,26 +639,46 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
     <div className="table-screen">
       <div className="arena">
         <div className="arena-room">
-          <HostFigure />
           <div className="oval-table">
             <div className="table-watermark">TEEN PATTI</div>
             <div className="pot-pill" title="Pot">
-              <span className="pot-coins" aria-hidden="true">🪙</span> {fmt(potAmount)}
-            </div>
-            <div className="pot-sub">
-              {room.mode === "bots" ? "Bot table" : room.isPublic ? "Public room" : "Private room"}
-              {room.locked ? " · 🔒 Locked" : ""} · {room.code}
-              {room.status === "playing" ? ` · Round ${room.round}` : room.status === "waiting" ? " · Waiting" : " · Round over"}
+              <span aria-hidden="true">🪙</span> {fmt(potAmount)}
             </div>
             {room.status === "playing" && secondsLeft !== null && (
               <div className="timerbar arena-timer"><div style={{ width: `${Math.min(100, (secondsLeft / 30) * 100)}%` }} /></div>
             )}
-            {room.status === "finished" && room.winnerIds.length > 0 && (
-              <div className="winner-banner arena-winner" key={`win-${room.round}`}>
-                👑 {room.seats.filter((s: Seat) => room.winnerIds.includes(s.playerId)).map((s: Seat) => s.username).join(" & ")}
-                {" "}wins {fmt(room.lastPot)} coins!
+            {room.status === "finished" && winners.length > 0 && (
+              <div className="winner-overlay" key={`win-${room.round}`} role="status">
+                <div className="winner-trophy">🏆</div>
+                <div className="winner-text">
+                  {winners.map((w) => w.username).join(" & ")} win{winners.length === 1 ? "s" : ""} {fmt(room.lastPot)} coins
+                </div>
+                {room.winnerHand && <div className="winner-hand">{room.winnerHand}</div>}
+                {winnerCards.length > 0 && (
+                  <div className="winner-cards">
+                    {winnerCards.map((c, i) => <PlayingCard key={i} card={c} />)}
+                  </div>
+                )}
+                <div className="winner-next">
+                  {nextRoundIn !== null && nextRoundIn > 0
+                    ? `Next round starts in ${nextRoundIn}s…`
+                    : room.message}
+                </div>
               </div>
             )}
+          </div>
+
+          <div className="arena-topbar">
+            <button className="round-btn" disabled={busy} onClick={leave} aria-label="Leave table" title="Leave table">‹</button>
+            <span className="arena-room-tag">
+              {room.mode === "bots" ? "Bot table" : room.code}
+              {room.status === "playing" ? ` · Round ${room.round}` : ""}
+              {room.locked ? " · 🔒" : ""}
+            </span>
+            {isAdmin
+              ? <button className="round-btn" disabled={busy} onClick={() => setShowAdmin((v) => !v)}
+                  aria-label="Admin panel" title="Admin panel">⚙</button>
+              : <span className="round-btn-spacer" />}
           </div>
 
           {slots.map((seat, i) => seat
@@ -678,93 +692,92 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
                 </button>
                 <div className="name-plate empty-plate">
                   <div className="plate-name">Invite friend</div>
-                  {isAdmin && room.status !== "playing" && (
+                  {isAdmin && (
                     <button className="btn ghost small" disabled={busy} onClick={() => act("admin_add_bot")}>+ Add bot</button>
                   )}
                 </div>
               </div>
             ))}
           {mySeat && renderSeat(mySeat, "pos-bottom", true)}
-
-          <div className="side-buttons left">
-            <button className="round-btn" disabled={busy} onClick={leave} aria-label="Leave table" title="Leave table">‹</button>
-            <button className="round-btn" onClick={onRules} aria-label="Rules and hand rankings" title="Rules">🏆</button>
-            <button className="round-btn" onClick={() => setShowFeed((v) => !v)} aria-label="Table messages" title="Table messages">💬</button>
-          </div>
-          <div className="side-buttons right">
-            <button className="round-btn gift" onClick={() => copyText(inviteLink, "Invite link copied — send it to your friends!")}
-              aria-label="Copy invite link" title="Invite friends">🎁</button>
-          </div>
         </div>
 
-        <div className="table-message" key={room.message}>{room.message}</div>
         <div className="info-bar">
-          <span>Boot Value: <b>{fmt(room.boot)}</b>{room.nextBoot ? ` → ${fmt(room.nextBoot)}` : ""}</span>
-          <span>Pot Limit: <b>{fmt(POT_LIMIT)}</b></span>
-          <span>Max Bet: <b>{fmt(MAX_BET)}</b></span>
-          <span>Chaal: <b>{fmt(chaal)}</b> · Blind: <b>{fmt(Math.ceil(chaal / 2))}</b></span>
+          <span>Boot <b>{fmt(room.boot)}</b>{room.nextBoot ? `→${fmt(room.nextBoot)}` : ""}</span>
+          <span>Pot Limit <b>{fmt(POT_LIMIT)}</b></span>
+          <span>Max Bet <b>{fmt(MAX_BET)}</b></span>
+          <span>Chaal <b>{fmt(chaal)}</b> · Blind <b>{fmt(Math.ceil(chaal / 2))}</b></span>
         </div>
       </div>
-
-      {(showFeed || room.status !== "playing") && room.feed?.length > 0 && (
-        <div className="feed">
-          {[...room.feed].slice(-4).reverse().map((f: any) => <div key={f.id} className="feed-item">{f.text}</div>)}
-        </div>
-      )}
 
       {room.status === "waiting" && (
-        <div className="card-panel center" style={{ marginTop: 16 }}>
-          <div className="muted">Share this room code or invite link with your friends</div>
-          <div className="code-big">{room.code}</div>
-          <div className="controls">
-            <button className="btn ghost" onClick={() => copyText(room.code, "Room code copied!")}>Copy code</button>
-            <button className="btn ghost" onClick={() => copyText(inviteLink, "Invite link copied — send it to your friends!")}>Copy invite link</button>
-            {isAdmin
-              ? <button className="btn" disabled={busy || !full} onClick={() => act("start")}>
-                  {full ? "▶ Start game" : `Waiting for players (${seated.length}/${room.maxPlayers})`}
-                </button>
-              : <span className="muted">{full ? "Waiting for the admin to start…" : `Waiting for players (${seated.length}/${room.maxPlayers})…`}</span>}
+        <>
+          {room.feed?.length > 0 && (
+            <div className="feed">
+              {[...room.feed].slice(-3).reverse().map((f: any) => <div key={f.id} className="feed-item">{f.text}</div>)}
+            </div>
+          )}
+          <div className="card-panel center waiting-panel">
+            <div className="muted">Share this room code or invite link with your friends</div>
+            <div className="code-big">{room.code}</div>
+            <div className="controls">
+              <button className="btn ghost" onClick={() => copyText(room.code, "Room code copied!")}>Copy code</button>
+              <button className="btn ghost" onClick={() => copyText(inviteLink, "Invite link copied — send it to your friends!")}>Copy invite link</button>
+              <button className="btn ghost" onClick={onRules}>Rules</button>
+              {isAdmin
+                ? <button className="btn" disabled={busy || !full} onClick={() => act("start")}>
+                    {full ? "▶ Start game" : `Waiting (${seated.length}/${room.maxPlayers})`}
+                  </button>
+                : <span className="muted">{full ? "Waiting for the admin to start…" : `Waiting for players (${seated.length}/${room.maxPlayers})…`}</span>}
+            </div>
           </div>
-        </div>
+        </>
       )}
 
-      {room.status === "playing" && mySeat && !myPacked && !mySeat.left && (
-        <div className="controls action-bar">
-          {!mySeen && <button className="btn see-btn" disabled={busy} onClick={() => act("see")}>👁 See cards</button>}
-          {myTurn && <>
-            <button className="btn" disabled={busy} onClick={() => act("chaal")}>{mySeen ? "Chaal" : "Blind"} · {fmt(myAmount)}</button>
-            <button className="btn" disabled={busy || chaal >= MAX_BET} onClick={() => act("raise")}>Raise ×2</button>
-            {activeCount === 2 && <button className="btn" disabled={busy} onClick={() => act("show")}>Show · {fmt(myAmount)}</button>}
-            {activeCount > 2 && mySeen && <button className="btn ghost" disabled={busy} onClick={() => act("sideshow")}>Side show</button>}
-            <button className="btn danger" disabled={busy} onClick={() => act("pack")}>Pack</button>
-          </>}
-          {!myTurn && <span className="muted">Waiting for {room.seats.find((s: Seat) => s.isTurn)?.username ?? "…"} to play…</span>}
+      {room.status === "playing" && mySeat && !mySeat.left && (
+        <div className="action-bar">
+          {mySeat.sittingOut ? (
+            <span className="muted">You are sitting out this round (not enough coins for the boot). The next round starts automatically.</span>
+          ) : myPacked ? (
+            <span className="muted">You packed — watching. Next round starts automatically.</span>
+          ) : (
+            <>
+              {!mySeen && (
+                <button className="btn see-btn" disabled={busy} onClick={() => act("see")}>👁 See cards</button>
+              )}
+              {myTurn ? (
+                <>
+                  <button className="btn" disabled={busy} onClick={() => act("chaal")}>
+                    {mySeen ? `Chaal · ${fmt(myAmount)}` : `Play Blind · ${fmt(myAmount)}`}
+                  </button>
+                  <button className="btn" disabled={busy || chaal >= MAX_BET} onClick={() => act("raise")}>
+                    Raise · {fmt(raiseAmount)}
+                  </button>
+                  {activeCount === 2 && (
+                    <button className="btn" disabled={busy} onClick={() => act("show")}>Show · {fmt(myAmount)}</button>
+                  )}
+                  {activeCount > 2 && mySeen && (
+                    <button className="btn ghost" disabled={busy} onClick={() => act("sideshow")}>Side show</button>
+                  )}
+                  <button className="btn danger" disabled={busy} onClick={() => act("pack")}>Pack</button>
+                </>
+              ) : (
+                <span className="muted">Waiting for {room.seats.find((s: Seat) => s.isTurn)?.username ?? "…"}…</span>
+              )}
+            </>
+          )}
         </div>
       )}
-      {room.status === "playing" && myPacked && mySeat && !mySeat.left &&
-        <p className="center muted">You packed this round. Watching the table…</p>}
 
       {room.status === "finished" && (
-        <div className="controls">
-          {isAdmin
-            ? <button className="btn" disabled={busy || !full} onClick={() => act("start")}>
-                {full ? "▶ Play next round" : `Waiting for players (${seated.length}/${room.maxPlayers})`}
-              </button>
-            : <span className="muted">Waiting for the admin to start the next round…</span>}
+        <div className="action-bar finished-bar">
+          <span className="muted">
+            {nextRoundIn !== null && nextRoundIn > 0
+              ? `Next round starts automatically in ${nextRoundIn}s — stay at the table to keep playing.`
+              : room.message}
+          </span>
+          <button className="btn ghost small" disabled={busy} onClick={leave}>Leave table</button>
         </div>
       )}
-
-      <div className="controls">
-        {isAdmin && (
-          <button className="btn admin-btn" disabled={busy} onClick={() => setShowAdmin((v) => !v)}>
-            ★ Admin panel {showAdmin ? "▲" : "▼"}
-          </button>
-        )}
-        <button className="btn ghost small" disabled={busy} onClick={leave}>Leave table</button>
-        {room.mode !== "bots" && (
-          <button className="btn ghost small" onClick={() => copyText(inviteLink, "Invite link copied!")}>Copy invite link</button>
-        )}
-      </div>
 
       {isAdmin && showAdmin && <AdminPanel room={room} me={me} busy={busy} act={act} />}
     </div>

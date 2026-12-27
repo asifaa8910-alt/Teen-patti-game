@@ -122,6 +122,13 @@ Virtual coins only — no real money, no payments.
   (loser packs; on a tie the asker packs).
 - Game starts only when the table is full (2/3/4 as chosen). Winner takes the
   whole pot; exact ties split it (remainder to earliest seats, deterministic).
+- Your own cards stay face-down (and their faces are withheld by the server)
+  until you tap **See cards**; a blind player can **Play Blind** / Raise /
+  Pack without seeing them.
+- After a round ends, the winner is announced in the middle of the table and
+  the **next round starts automatically** after ~4.5 seconds, repeating until
+  you leave. Players below the boot sit out; if fewer than two players can
+  pay the boot, the table waits (the admin can assign coins to unblock it).
 
 ## Run locally
 
