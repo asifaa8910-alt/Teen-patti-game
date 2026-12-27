@@ -1,10 +1,10 @@
-import { json, fail, requirePlayer, unauthorized, tooMany } from "@/lib/api";
+import { json, fail, requireSessionPlayer, unauthorized, tooMany } from "@/lib/api";
 import { roomActionLimiter } from "@/lib/ratelimit";
 import { roomAction } from "@/lib/service";
 
 export async function POST(req: Request, ctx: { params: Promise<{ code: string }> }) {
   try {
-    const player = await requirePlayer();
+    const player = await requireSessionPlayer();
     if (!player) return unauthorized();
     const limit = roomActionLimiter.check(player.id);
     if (!limit.allowed) return tooMany(limit.retryAfterSeconds);

@@ -14,6 +14,8 @@ export interface Store {
   createRoom(state: RoomState): Promise<boolean>; // false if code taken
   listPublicRooms(): Promise<RoomState[]>;
   getRoom(code: string): Promise<RoomState | null>;
+  /** Batch balance lookup in ONE query (poll path must stay lean). */
+  getBalances(ids: string[]): Promise<Map<string, number>>;
   /** Run fn against a locked room; persist state, changed balances and transactions atomically. */
   withRoom<T>(code: string, actionId: string | null,
     fn: (state: RoomState, balances: Balances, txs: Tx[]) => T): Promise<{ result: T; duplicate: boolean } | null>;
@@ -150,6 +152,17 @@ const pgStore: Store = {
     const res = await (await getPool()).query(`SELECT state FROM rooms WHERE code=$1`, [code]);
     return res.rows[0] ? (res.rows[0].state as RoomState) : null;
   },
+  async getBalances(ids) {
+    await ensureSchema();
+    const map = new Map<string, number>();
+    const human = ids.filter((id) => !id.startsWith("bot:"));
+    if (human.length) {
+      const res = await (await getPool()).query(
+        `SELECT id, coins FROM players WHERE id = ANY($1)`, [human]);
+      for (const r of res.rows) map.set(r.id, Number(r.coins));
+    }
+    return map;
+  },
   async withRoom(code, actionId, fn) {
     await ensureSchema();
     const client = await (await getPool()).connect();
@@ -171,15 +184,19 @@ const pgStore: Store = {
       }
       // Bots have no account row; their stack lives in the room state.
       for (const s of state.seats) if (s.isBot) balances.set(s.playerId, s.botCoins ?? CONFIG.botStack);
-      const before = JSON.stringify(state) + JSON.stringify([...balances]);
+      const beforeState = JSON.stringify(state);
+      const beforeBalances = new Map(balances);
       const txs: Tx[] = [];
       const result = fn(state, balances, txs); // may throw GameError -> rollback
       for (const s of state.seats) if (s.isBot && balances.has(s.playerId)) s.botCoins = balances.get(s.playerId);
       // Only bump the version when something actually changed, so client
       // polling never replays animations or flickers on a no-op fetch.
-      const changed = JSON.stringify(state) + JSON.stringify([...balances]) !== before;
-      if (changed) state.version += 1;
-      for (const [id, coins] of balances) {
+      const stateChanged = JSON.stringify(state) !== beforeState;
+      const changedBalances = [...balances].filter(([id, c]) => beforeBalances.get(id) !== c);
+      if (stateChanged || changedBalances.length) state.version += 1;
+      // Lean writes: only rows that actually changed (a no-op poll that
+      // reached here writes nothing at all).
+      for (const [id, coins] of changedBalances) {
         if (coins < 0) throw new Error("Negative balance prevented");
         if (!id.startsWith("bot:"))
           await client.query(`UPDATE players SET coins=$1 WHERE id=$2`, [coins, id]);
@@ -187,8 +204,9 @@ const pgStore: Store = {
       for (const tx of txs)
         await client.query(`INSERT INTO coin_transactions (player_id, room_id, amount, reason) VALUES ($1,$2,$3,$4)`,
           [tx.playerId, code, tx.amount, tx.reason]);
-      await client.query(`UPDATE rooms SET state=$1, status=$2, version=$3, updated_at=now() WHERE code=$4`,
-        [JSON.stringify(state), state.status, state.version, code]);
+      if (stateChanged || changedBalances.length || txs.length)
+        await client.query(`UPDATE rooms SET state=$1, status=$2, version=$3, updated_at=now() WHERE code=$4`,
+          [JSON.stringify(state), state.status, state.version, code]);
       await client.query("COMMIT");
       return { result, duplicate: false };
     } catch (err) {
@@ -248,6 +266,11 @@ const memStore: Store = {
       .map((r) => structuredClone(r));
   },
   async getRoom(code) { const r = mem.rooms.get(code); return r ? structuredClone(r) : null; },
+  async getBalances(ids) {
+    const map = new Map<string, number>();
+    for (const id of ids) { const p = mem.players.get(id); if (p) map.set(id, p.coins); }
+    return map;
+  },
   async withRoom(code, actionId, fn) {
     return memLock(() => {
       if (actionId) {

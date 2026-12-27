@@ -276,18 +276,24 @@ export function tick(state: RoomState, balances: Balances, txs: Tx[]): boolean {
   return true;
 }
 
-/**
- * Let the current bot act — at most one bot action per call, paced so the
- * table animates smoothly instead of resolving instantly. Called on every
- * room poll/action. `now`/`rand` are injectable for tests.
- */
-export function tickBots(state: RoomState, balances: Balances, txs: Tx[],
-  now: number = Date.now(), rand: () => number = Math.random): boolean {
+export const BOT_PACE_MS = 350;
+
+/** Is a server tick (turn timeout, bot move, auto next round) due right now?
+ *  Lets the poll path stay read-only when nothing needs to change. */
+export function tickDue(state: RoomState, now: number = Date.now()): boolean {
   normalizeRoom(state);
+  if (state.status === "finished")
+    return Boolean(state.roundEndedAt && now >= state.roundEndedAt + CONFIG.autoNextRoundDelayMs);
   if (state.status !== "playing") return false;
   const seat = state.seats[state.turnIndex];
-  if (!seat?.isBot || seat.packed || seat.left) return false;
-  if (now - (state.lastActionAt ?? 0) < 650) return false; // pacing between actions
+  if (!seat || seat.packed || seat.left) return false;
+  if (seat.isBot) return now - (state.lastActionAt ?? 0) >= BOT_PACE_MS;
+  return Boolean(state.turnDeadline && now >= state.turnDeadline);
+}
+
+function botActOnce(state: RoomState, balances: Balances, txs: Tx[], rand: () => number): boolean {
+  const seat = state.seats[state.turnIndex];
+  if (state.status !== "playing" || !seat?.isBot || seat.packed || seat.left) return false;
   const action = decideBotAction({
     cards: seat.cards, seen: seat.seen, contribution: seat.contribution,
     boot: state.boot, currentChaal: state.currentChaal, pot: state.pot,
@@ -301,6 +307,31 @@ export function tickBots(state: RoomState, balances: Balances, txs: Tx[],
     applyAction(state, balances, txs, seat.playerId, "pack");
   }
   return true;
+}
+
+/**
+ * Let bots act in a short chain (up to `maxActions`) so a human is not stuck
+ * waiting one poll per bot. A bot "see" does not advance the turn, so it is
+ * followed immediately by that bot's real action in the same chain.
+ * Pacing: the first bot action waits BOT_PACE_MS after the previous action
+ * unless `immediate` (called from the request that just advanced the turn
+ * to a bot, so the response already includes the bot reply).
+ * Returns how many bot actions were taken.
+ */
+export function tickBots(state: RoomState, balances: Balances, txs: Tx[],
+  now: number = Date.now(), rand: () => number = Math.random,
+  opts: { maxActions?: number; immediate?: boolean } = {}): number {
+  normalizeRoom(state);
+  const max = opts.maxActions ?? 7; // 3 bots x (see + act) + 1
+  let taken = 0;
+  while (taken < max && state.status === "playing") {
+    const seat = state.seats[state.turnIndex];
+    if (!seat?.isBot || seat.packed || seat.left) break;
+    if (taken === 0 && !opts.immediate && now - (state.lastActionAt ?? 0) < BOT_PACE_MS) break;
+    if (!botActOnce(state, balances, txs, rand)) break;
+    taken += 1;
+  }
+  return taken;
 }
 
 export type ActionType = "start" | "see" | "chaal" | "raise" | "pack" | "show" | "sideshow" | "leave";
@@ -559,7 +590,7 @@ export function publicView(state: RoomState, viewerId: string, balances: Balance
     nextRoundAt: state.status === "finished" && state.roundEndedAt
       ? state.roundEndedAt + CONFIG.autoNextRoundDelayMs : null,
     message: state.message, version: state.version,
-    feed: state.feed ?? [],
+    feed: (state.feed ?? []).slice(-8),
     serverNow: Date.now(),
     seats: state.seats.filter((s) => !s.left || state.status === "playing").map((s) => {
       const isViewer = s.playerId === viewerId;

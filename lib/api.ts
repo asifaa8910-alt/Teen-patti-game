@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { currentPlayerId } from "./auth.ts";
+import { currentPlayerId, currentSession } from "./auth.ts";
 import { store, type Player } from "./store.ts";
 import { GameError } from "./engine.ts";
 
@@ -19,3 +19,12 @@ export const tooMany = (retryAfterSeconds: number) =>
   NextResponse.json(
     { error: `Too many requests. Please wait ${retryAfterSeconds} seconds and try again.` },
     { status: 429, headers: { "Retry-After": String(retryAfterSeconds) } });
+
+/** Session-claims-only player (no DB roundtrip) for hot room poll/action
+ *  paths. Coins are read from the room transaction / batch lookup anyway,
+ *  and seat membership is enforced by the engine. */
+export async function requireSessionPlayer(): Promise<Player | null> {
+  const session = await currentSession();
+  if (!session) return null;
+  return { id: session.id, username: session.username, passwordHash: "", coins: 0 };
+}

@@ -100,7 +100,7 @@ Virtual coins only — no real money, no payments.
   state is fetched or an action is taken.
 - **Bots** (`lib/bots.ts`): pure decision logic from the bot's own cards plus
   public table info only — bots never peek at your cards. They act
-  server-side, one paced action per poll, with a 5,000-coin table stack that
+  server-side in short chains within the request that advanced the turn to them, with a 5,000-coin table stack that
   refills between rounds. Bot seats can also fill empty multiplayer seats
   (admin: "Add bot").
 - **Local dev fallback**: if neither the Amplify backend env nor
@@ -226,7 +226,7 @@ Notes:
   state from `local init` — never commit them.
 - Preview and production have separate databases, so test accounts/coins
   created on preview do not carry over to production.
-- Sync uses 0.9s polling, which works on Amplify's serverless hosting.
+- Sync uses adaptive polling (~450ms in a round), which works on serverless hosting.
 
 ## Project structure
 
@@ -249,7 +249,12 @@ tests/*.test.mjs        Unit tests: engine, admin grants/controls, bots, rate li
 
 ## Known limits
 
-- Sync is 0.9s polling, not websockets (serverless constraint on Vercel/Amplify).
+- Sync is adaptive polling (~450ms in a round, slower while waiting, paused
+  when the tab is hidden), not websockets — true websockets are not possible
+  on Vercel hobby/serverless, so ~450ms is the sync floor.
+- On Vercel, `vercel.json` pins functions to `sin1` (Singapore) to sit next
+  to the Neon database there; keep function and database regions together
+  or every query pays cross-region latency.
 - No password reset / email — usernames are the identity; pick a password you remember.
 - If a player's balance falls below the boot they can't start a new round —
   the table admin can assign them coins from the admin panel, or they can

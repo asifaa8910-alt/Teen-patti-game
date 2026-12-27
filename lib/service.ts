@@ -1,7 +1,7 @@
 import { randomInt } from "node:crypto";
 import { store, type Player } from "./store.ts";
 import {
-  newRoom, joinRoom, applyAction, applyAdminAction, tick, tickBots, tickAutoNextRound, makeBotSeat,
+  newRoom, joinRoom, applyAction, applyAdminAction, tick, tickBots, tickAutoNextRound, tickDue, makeBotSeat,
   publicView, GameError, type ActionType, type AdminActionType, type AdminPayload, type RoomState,
 } from "./engine.ts";
 import { CONFIG } from "./config.ts";
@@ -14,11 +14,12 @@ function makeCode(): string {
 }
 
 async function balancesFor(state: RoomState): Promise<Map<string, number>> {
-  const map = new Map<string, number>();
+  // ONE batch query for all humans (was one sequential query per seat —
+  // the main poll latency when DB and function are in different regions).
+  const map = await store.getBalances(state.seats.map((s) => s.playerId));
   for (const seat of state.seats) {
-    if (seat.isBot) { map.set(seat.playerId, seat.botCoins ?? CONFIG.botStack); continue; }
-    const p = await store.getPlayerById(seat.playerId);
-    map.set(seat.playerId, p?.coins ?? 0);
+    if (seat.isBot) map.set(seat.playerId, seat.botCoins ?? CONFIG.botStack);
+    else if (!map.has(seat.playerId)) map.set(seat.playerId, 0);
   }
   return map;
 }
@@ -52,26 +53,37 @@ export async function createBotRoom(player: Player, botCount: number, boot?: num
 
 export async function joinRoomByCode(player: Player, code: string) {
   const clean = code.trim().toUpperCase();
-  const out = await store.withRoom(clean, null, (state) => {
+  const out = await store.withRoom(clean, null, (state, balances) => {
     joinRoom(state, player.id, player.username);
-    return state;
+    if (!balances.has(player.id)) balances.set(player.id, 0);
+    return { state, balances };
   });
   if (!out) throw new GameError("Room not found. Check the code and try again.");
-  return publicView(out.result, player.id, await balancesFor(out.result));
+  // Joiner's real balance is not in the pre-join seat list; refresh batch.
+  return publicView(out.result.state, player.id, await balancesFor(out.result.state));
 }
 
-/** Fetch room view; enforces the turn timer and lets a bot act (paced). */
+/** Fetch room view. Lean poll path: read-only (2 queries, no locks/writes)
+ *  unless a tick is actually due (bot move, turn timeout, auto next round),
+ *  in which case the locked write path re-checks and applies it. */
 export async function getRoomView(player: Player, code: string) {
   const clean = code.trim().toUpperCase();
+  const peek = await store.getRoom(clean);
+  if (!peek) throw new GameError("Room not found.");
+  if (!tickDue(peek)) {
+    return publicView(peek, player.id, await balancesFor(peek));
+  }
   const out = await store.withRoom(clean, null, (state, balances, txs) => {
     tick(state, balances, txs);
     tickBots(state, balances, txs);
     tickAutoNextRound(state, balances, txs);
+    // A freshly dealt round may put a bot first — let it move in this
+    // same request instead of waiting for the next poll.
+    if (state.status === "playing") tickBots(state, balances, txs, Date.now(), Math.random, { immediate: true });
     return { state, balances };
   });
   if (!out) throw new GameError("Room not found.");
-  const balances = await balancesFor(out.result.state);
-  return publicView(out.result.state, player.id, balances);
+  return publicView(out.result.state, player.id, out.result.balances);
 }
 
 const ACTIONS: ActionType[] = ["start", "see", "chaal", "raise", "pack", "show", "sideshow", "leave"];
@@ -94,11 +106,15 @@ export async function roomAction(player: Player, code: string, actionId: string,
     // e.g. an admin grant to a broke player can unblock the auto next round;
     // a leave is applied first so the leaver is not dealt in.
     tickAutoNextRound(state, balances, txs);
-    return state;
+    // Bots reply in the SAME request that advanced the turn to them, so
+    // the human sees the bot move(s) in this response — no poll wait.
+    if (state.status === "playing")
+      tickBots(state, balances, txs, Date.now(), Math.random, { immediate: true });
+    return { state, balances };
   });
   if (!out) throw new GameError("Room not found.");
   if (out.duplicate) return getRoomView(player, clean); // idempotent: return current state
-  return publicView(out.result, player.id, await balancesFor(out.result));
+  return publicView(out.result.state, player.id, out.result.balances);
 }
 
 export async function lobbyData(player: Player) {

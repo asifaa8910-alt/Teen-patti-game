@@ -24,11 +24,15 @@ export async function setSessionCookie(playerId: string, username: string): Prom
 export async function clearSessionCookie(): Promise<void> {
   (await cookies()).delete(COOKIE);
 }
-export async function currentPlayerId(): Promise<string | null> {
+export async function currentSession(): Promise<{ id: string; username: string } | null> {
   const token = (await cookies()).get(COOKIE)?.value;
   if (!token) return null;
   try {
     const { payload } = await jwtVerify(token, secret());
-    return payload.sub ?? null;
+    if (!payload.sub) return null;
+    return { id: payload.sub, username: String(payload.username ?? "") };
   } catch { return null; }
+}
+export async function currentPlayerId(): Promise<string | null> {
+  return (await currentSession())?.id ?? null;
 }

@@ -1,10 +1,10 @@
-import { json, fail, requirePlayer, unauthorized, tooMany } from "@/lib/api";
+import { json, fail, requireSessionPlayer, unauthorized, tooMany } from "@/lib/api";
 import { roomCreateLimiter, roomJoinLimiter } from "@/lib/ratelimit";
 import { createRoom, createBotRoom, joinRoomByCode } from "@/lib/service";
 
 export async function POST(req: Request) {
   try {
-    const player = await requirePlayer();
+    const player = await requireSessionPlayer();
     if (!player) return unauthorized();
     const body = await req.json();
     if (body.joinCode) {

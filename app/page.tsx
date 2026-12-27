@@ -134,12 +134,21 @@ export default function Home() {
   // Optimistic UI (visual only): flip/dim instantly, server reconciles.
   const [optimistic, setOptimistic] = useState<{ seen?: boolean; packed?: boolean }>({});
   const [busy, setBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const [toast, setToast] = useState("");
   const roomCodeRef = useRef<string | null>(null);
+  const roomRef = useRef<Room | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollInFlightRef = useRef(false);
+  const pollQueuedRef = useRef(false);
+  const pollFailsRef = useRef(0);
+  const pendingRef = useRef<string | null>(null);
+  const serverOffsetRef = useRef(0); // serverNow - clientNow, for timers
   const lastFeedRef = useRef(0);
   const landingDoneRef = useRef(false);
   roomCodeRef.current = room?.code ?? null;
+  roomRef.current = room;
 
   const refreshLobby = useCallback(async () => {
     try { const data = await api("/api/lobby"); setLobby(data); setMe(data.me); } catch { /* ignore */ }
@@ -166,21 +175,67 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Poll the room for sync (serverless has no websockets). Version-guarded so
-  // an unchanged poll never re-renders or replays animations.
+  // Accept a room payload without ever rolling back to a stale poll that
+  // raced a newer action response. serverNow always refreshes the clock
+  // offset used for turn/next-round countdowns.
+  const acceptRoom = useCallback((data: Room, force = false) => {
+    if (data.serverNow) serverOffsetRef.current = data.serverNow - Date.now();
+    setRoom((prev) => {
+      if (!prev || prev.code !== data.code) return data;
+      if (data.version > prev.version || (force && data.version >= prev.version)) return data;
+      return prev;
+    });
+  }, []);
+
+  const pollRoom = useCallback(async () => {
+    const code = roomCodeRef.current;
+    if (!code || document.visibilityState === "hidden") return;
+    if (pollInFlightRef.current) { pollQueuedRef.current = true; return; }
+    pollInFlightRef.current = true;
+    try {
+      const data: Room = await api(`/api/rooms/${code}`);
+      pollFailsRef.current = 0;
+      acceptRoom(data);
+    } catch {
+      pollFailsRef.current += 1;
+      if (pollFailsRef.current === 3) setToast("Connection slow — reconnecting…");
+    } finally {
+      pollInFlightRef.current = false;
+      if (pollQueuedRef.current) { pollQueuedRef.current = false; void pollRoom(); }
+    }
+  }, [acceptRoom]);
+
+  const schedulePoll = useCallback((delay?: number) => {
+    if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+    const status = roomRef.current?.status;
+    const base = delay ?? (status === "playing" || status === "finished" ? 450 : 1800);
+    const backoff = Math.min(2000, pollFailsRef.current * 500);
+    pollTimerRef.current = setTimeout(async () => {
+      await pollRoom();
+      if (roomCodeRef.current) schedulePoll();
+    }, base + backoff);
+  }, [pollRoom]);
+
+  // Adaptive polling: ~450ms in a round, slower while waiting, paused when
+  // the tab is hidden, instant resync on focus/visibility return.
   useEffect(() => {
-    if (!room) return;
-    const t = setInterval(async () => {
-      const code = roomCodeRef.current;
-      if (!code) return;
-      try {
-        const data: Room = await api(`/api/rooms/${code}`);
-        setRoom((prev) => (prev && data.version <= prev.version ? prev : data));
-      } catch { /* transient */ }
-    }, 900);
+    if (!room?.code) return;
+    schedulePoll(0);
     const clock = setInterval(() => setNow(Date.now()), 250);
-    return () => { clearInterval(t); clearInterval(clock); };
-  }, [room?.code]); // eslint-disable-line react-hooks/exhaustive-deps
+    const onVisible = () => {
+      if (document.visibilityState === "visible") { void pollRoom(); schedulePoll(); }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    window.addEventListener("online", onVisible);
+    return () => {
+      if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
+      clearInterval(clock);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+      window.removeEventListener("online", onVisible);
+    };
+  }, [room?.code, pollRoom, schedulePoll]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (me && phase === "home") { refreshLobby(); const t = setInterval(refreshLobby, 5000); return () => clearInterval(t); }
@@ -223,24 +278,37 @@ export default function Home() {
     if (joinCode) setNotice(`Welcome, ${data.username}! You have an invite for room ${joinCode} — join it below.`);
   });
 
-  const enterRoom = (data: Room) => { lastFeedRef.current = 0; setRoom(data); setPhase("table"); };
+  const enterRoom = (data: Room) => {
+    lastFeedRef.current = 0;
+    if (data.serverNow) serverOffsetRef.current = data.serverNow - Date.now();
+    setRoom(data); setPhase("table");
+  };
   const createRoom = () => guard(async () => enterRoom(await api("/api/rooms", { maxPlayers: mode, isPublic, boot })));
   const playBots = () => guard(async () => enterRoom(await api("/api/rooms", { mode: "bots", botCount, boot: botBoot })));
   const joinRoom = (code: string) => guard(async () => enterRoom(await api("/api/rooms", { joinCode: code })));
-  const act = (type: string, payload: Record<string, unknown> = {}) => guard(async () => {
-    if (!room) return;
-    // Safe optimistic updates: only my own card flip / pack dimming.
-    // Coins and pot are never guessed — they wait for the server.
+  const act = async (type: string, payload: Record<string, unknown> = {}) => {
+    const current = roomRef.current;
+    if (!current || pendingRef.current) return; // double-tap guard (sync)
+    pendingRef.current = type;
+    setPendingAction(type);
+    setError("");
+    // Instant feel: flip/dim immediately; coins/pot wait for the server.
     if (type === "see") setOptimistic({ seen: true });
     if (type === "pack") setOptimistic({ packed: true });
     try {
       const actionId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const data: Room = await api(`/api/rooms/${room.code}/action`, { actionId, type, ...payload });
-      setRoom((prev) => (prev && data.version < prev.version ? prev : data));
+      const data: Room = await api(`/api/rooms/${current.code}/action`, { actionId, type, ...payload });
+      acceptRoom(data, true);
+    } catch (e: any) {
+      setError(e.message);
+      void pollRoom(); // resync after a rejected/stale action
     } finally {
-      setOptimistic({}); // reconcile / roll back to server state
+      pendingRef.current = null;
+      setPendingAction(null);
+      setOptimistic({});
+      schedulePoll(300); // catch bot replies / next-round promptly
     }
-  });
+  };
   const leaveToHome = () => guard(async () => {
     if (room) { try { await api(`/api/rooms/${room.code}/action`, { actionId: `${Date.now()}-leave`, type: "leave" }); } catch { /* ignore */ } }
     setRoom(null); setPhase("home"); await refreshLobby();
@@ -485,7 +553,8 @@ export default function Home() {
 
       {/* ---------- table ---------- */}
       {phase === "table" && me && room && (
-        <Table room={room} me={me} busy={busy} now={now} act={act} leave={leaveToHome}
+        <Table room={room} me={me} busy={busy} pendingAction={pendingAction} now={now}
+          serverOffset={serverOffsetRef.current} act={act} leave={leaveToHome}
           copyText={copyText} inviteLink={inviteLink} optimistic={optimistic}
           onRules={() => setShowRules(true)} />
       )}
@@ -542,7 +611,7 @@ function SkeletonRows() {
 const POT_LIMIT = 20000; // mirrors lib/config.ts
 const MAX_BET = 1600; // seen-chaal cap, mirrors lib/config.ts maxChaal
 
-function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimistic, onRules }: any) {
+function Table({ room, me, busy, pendingAction, now, serverOffset, act, leave, copyText, inviteLink, optimistic, onRules }: any) {
   const [showAdmin, setShowAdmin] = useState(false);
   const mySeat: Seat | undefined = room.seats.find((s: Seat) => s.playerId === me.id);
   const seated = room.seats.filter((s: Seat) => !s.left);
@@ -554,7 +623,7 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
   const myAmount = mySeen ? chaal : Math.ceil(chaal / 2);
   const raised = Math.min(chaal * 2, MAX_BET);
   const raiseAmount = mySeen ? raised : Math.ceil(raised / 2);
-  const skew = Date.now() - room.serverNow;
+  const skew = -(serverOffset ?? (room.serverNow - Date.now()));
   const secondsLeft = room.turnDeadline
     ? Math.max(0, Math.ceil((room.turnDeadline - (now - skew)) / 1000)) : null;
   const nextRoundIn = room.nextRoundAt
@@ -562,6 +631,7 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
   const full = seated.length >= room.maxPlayers;
   const isAdmin = room.isAdmin;
   const potAmount = room.status === "finished" ? room.lastPot : room.pot;
+  const actBusy = Boolean(pendingAction);
   const winners: Seat[] = room.seats.filter((s: Seat) => room.winnerIds.includes(s.playerId));
   const winnerCards = winners.flatMap((w) => w.cards.filter(Boolean) as { rank: number; suit: string }[]);
 
@@ -598,7 +668,7 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
             {seat.isAdmin && <span className="admin-star" title="Table admin">★</span>}
           </div>
           {showCards && (
-            <div className={`fan-hand ${isMe ? "my-hand" : ""} ${isMe && seen ? "flip-in" : ""}`}
+            <div className={`fan-hand ${isMe ? "my-hand" : ""} ${isMe && seen ? "flip-in" : ""} ${isMe && pendingAction === "see" ? "flipping" : ""}`}
               key={`${room.round}-${seat.playerId}-${isMe && seen ? "seen" : "blind"}`}>
               {seat.cards.map((c: CardT, i: number) => (
                 <div key={`${room.round}-${i}`} className={`fan-slot f${i}`}>
@@ -626,9 +696,12 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
           <div className="seat-badges">
             {seat.allIn && !packed && room.status === "playing" && <span className="badge">All-in</span>}
             {seat.isTurn && room.status === "playing" && (
-              <span className="badge turn-badge">{isMe ? "Your turn" : "Playing"}{secondsLeft !== null ? ` ${secondsLeft}s` : ""}</span>
+              <span className="badge turn-badge">{isMe ? "Your turn" : `${secondsLeft ?? ""}s`}</span>
             )}
             {seat.handName && <span className="badge hand-badge">{seat.handName}</span>}
+            {seat.isTurn && room.status === "playing" && secondsLeft !== null && (
+              <div className="seat-timer"><div style={{ width: `${Math.min(100, (secondsLeft / 30) * 100)}%` }} /></div>
+            )}
           </div>
         ) : null}
       </div>
@@ -644,9 +717,6 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
             <div className="pot-pill" title="Pot">
               <span aria-hidden="true">🪙</span> {fmt(potAmount)}
             </div>
-            {room.status === "playing" && secondsLeft !== null && (
-              <div className="timerbar arena-timer"><div style={{ width: `${Math.min(100, (secondsLeft / 30) * 100)}%` }} /></div>
-            )}
             {room.status === "finished" && winners.length > 0 && (
               <div className="winner-overlay" key={`win-${room.round}`} role="status">
                 <div className="winner-trophy">🏆</div>
@@ -670,11 +740,9 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
 
           <div className="arena-topbar">
             <button className="round-btn" disabled={busy} onClick={leave} aria-label="Leave table" title="Leave table">‹</button>
-            <span className="arena-room-tag">
-              {room.mode === "bots" ? "Bot table" : room.code}
-              {room.status === "playing" ? ` · Round ${room.round}` : ""}
-              {room.locked ? " · 🔒" : ""}
-            </span>
+            {room.status === "waiting"
+              ? <span className="arena-room-tag">{room.mode === "bots" ? "Bot table" : room.code}{room.locked ? " · 🔒" : ""}</span>
+              : <span />}
             {isAdmin
               ? <button className="round-btn" disabled={busy} onClick={() => setShowAdmin((v) => !v)}
                   aria-label="Admin panel" title="Admin panel">⚙</button>
@@ -702,6 +770,7 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
         </div>
 
         <div className="info-bar">
+          {room.round > 0 && <span>Round <b>{room.round}</b></span>}
           <span>Boot <b>{fmt(room.boot)}</b>{room.nextBoot ? `→${fmt(room.nextBoot)}` : ""}</span>
           <span>Pot Limit <b>{fmt(POT_LIMIT)}</b></span>
           <span>Max Bet <b>{fmt(MAX_BET)}</b></span>
@@ -742,23 +811,23 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimist
           ) : (
             <>
               {!mySeen && (
-                <button className="btn see-btn" disabled={busy} onClick={() => act("see")}>👁 See cards</button>
+                <button className="btn see-btn" disabled={actBusy} onClick={() => act("see")}>{pendingAction === "see" ? "👁 Revealing…" : "👁 See cards"}</button>
               )}
               {myTurn ? (
                 <>
-                  <button className="btn" disabled={busy} onClick={() => act("chaal")}>
+                  <button className="btn" disabled={actBusy} onClick={() => act("chaal")}>
                     {mySeen ? `Chaal · ${fmt(myAmount)}` : `Play Blind · ${fmt(myAmount)}`}
                   </button>
-                  <button className="btn" disabled={busy || chaal >= MAX_BET} onClick={() => act("raise")}>
+                  <button className="btn" disabled={actBusy || chaal >= MAX_BET} onClick={() => act("raise")}>
                     Raise · {fmt(raiseAmount)}
                   </button>
                   {activeCount === 2 && (
-                    <button className="btn" disabled={busy} onClick={() => act("show")}>Show · {fmt(myAmount)}</button>
+                    <button className="btn" disabled={actBusy} onClick={() => act("show")}>Show · {fmt(myAmount)}</button>
                   )}
                   {activeCount > 2 && mySeen && (
-                    <button className="btn ghost" disabled={busy} onClick={() => act("sideshow")}>Side show</button>
+                    <button className="btn ghost" disabled={actBusy} onClick={() => act("sideshow")}>Side show</button>
                   )}
-                  <button className="btn danger" disabled={busy} onClick={() => act("pack")}>Pack</button>
+                  <button className="btn danger" disabled={actBusy} onClick={() => act("pack")}>Pack</button>
                 </>
               ) : (
                 <span className="muted">Waiting for {room.seats.find((s: Seat) => s.isTurn)?.username ?? "…"}…</span>
