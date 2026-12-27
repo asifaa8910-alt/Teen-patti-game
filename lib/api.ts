@@ -15,3 +15,7 @@ export async function requirePlayer(): Promise<Player | null> {
   return store.getPlayerById(id);
 }
 export const unauthorized = () => json({ error: "Please log in first." }, 401);
+export const tooMany = (retryAfterSeconds: number) =>
+  NextResponse.json(
+    { error: `Too many requests. Please wait ${retryAfterSeconds} seconds and try again.` },
+    { status: 429, headers: { "Retry-After": String(retryAfterSeconds) } });

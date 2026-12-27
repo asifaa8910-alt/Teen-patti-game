@@ -24,11 +24,23 @@ const fmt = (n: number) => n.toLocaleString("en-IN");
 const BOOTS = [10, 20, 50, 100, 200, 500];
 
 async function api(path: string, body?: unknown) {
-  const res = await fetch(path, {
-    method: body ? "POST" : "GET",
-    headers: { "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000); // 10s timeout
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: body ? "POST" : "GET",
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (e: any) {
+    if (e?.name === "AbortError")
+      throw new Error("The server is taking too long. Check your connection and try again.");
+    throw new Error("Network problem. Check your connection and try again.");
+  } finally {
+    clearTimeout(timer);
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? "Something went wrong");
   return data;
@@ -114,6 +126,11 @@ export default function Home() {
   const [lobby, setLobby] = useState<any>(null);
   const [room, setRoom] = useState<Room | null>(null);
   const [showRules, setShowRules] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [playTab, setPlayTab] = useState<"bots" | "multi">("multi");
+  const [openSection, setOpenSection] = useState<string | null>(null);
+  // Optimistic UI (visual only): flip/dim instantly, server reconciles.
+  const [optimistic, setOptimistic] = useState<{ seen?: boolean; packed?: boolean }>({});
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [toast, setToast] = useState("");
@@ -210,9 +227,17 @@ export default function Home() {
   const joinRoom = (code: string) => guard(async () => enterRoom(await api("/api/rooms", { joinCode: code })));
   const act = (type: string, payload: Record<string, unknown> = {}) => guard(async () => {
     if (!room) return;
-    const actionId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const data: Room = await api(`/api/rooms/${room.code}/action`, { actionId, type, ...payload });
-    setRoom((prev) => (prev && data.version < prev.version ? prev : data));
+    // Safe optimistic updates: only my own card flip / pack dimming.
+    // Coins and pot are never guessed — they wait for the server.
+    if (type === "see") setOptimistic({ seen: true });
+    if (type === "pack") setOptimistic({ packed: true });
+    try {
+      const actionId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const data: Room = await api(`/api/rooms/${room.code}/action`, { actionId, type, ...payload });
+      setRoom((prev) => (prev && data.version < prev.version ? prev : data));
+    } finally {
+      setOptimistic({}); // reconcile / roll back to server state
+    }
   });
   const leaveToHome = () => guard(async () => {
     if (room) { try { await api(`/api/rooms/${room.code}/action`, { actionId: `${Date.now()}-leave`, type: "leave" }); } catch { /* ignore */ } }
@@ -222,6 +247,14 @@ export default function Home() {
     try { await navigator.clipboard.writeText(text); setNotice(label); }
     catch { setNotice(text); }
   };
+  const openHomeSection = (section: string) => {
+    setMenuOpen(false); setPhase("home"); setOpenSection(section);
+    setTimeout(() => document.getElementById(`home-${section}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+  };
+  const logout = () => guard(async () => {
+    setMenuOpen(false);
+    await api("/api/auth/logout", {}); setMe(null); setRoom(null); setPassword(""); setPhase("username");
+  });
   const inviteLink = room && typeof window !== "undefined" ? `${window.location.origin}/?room=${room.code}` : "";
 
   /* ---------- landing ---------- */
@@ -237,18 +270,38 @@ export default function Home() {
 
   return (
     <div className="wrap">
-      <div className="topbar">
-        <button className="logo-mini" onClick={() => me && phase === "table" ? undefined : me && setPhase("home")} aria-label="Teen Patti home">
+      <nav className="navbar">
+        <button className="logo-mini" onClick={() => { if (me && phase !== "table") setPhase("home"); }} aria-label="Teen Patti home">
           <span className="logo-mini-cards">♠</span> Teen Patti
         </button>
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-          {me && <div className="pill">{me.username} · 🪙 <b>{fmt(room?.seats.find((s) => s.playerId === me.id)?.coins ?? me.coins)}</b></div>}
-          <button className="btn ghost small" onClick={() => setShowRules(true)}>Rules</button>
-          {me && <button className="btn ghost small" onClick={() => guard(async () => {
-            await api("/api/auth/logout", {}); setMe(null); setRoom(null); setPassword(""); setPhase("username");
-          })}>Log out</button>}
+        <div className="navbar-right">
+          {me && <div className="pill coin-pill">🪙 <b>{fmt(room?.seats.find((s) => s.playerId === me.id)?.coins ?? me.coins)}</b></div>}
+          {me ? (
+            <div className="menu-wrap">
+              <button className="btn ghost small menu-btn" aria-haspopup="menu" aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((v) => !v)}>
+                <span className="menu-avatar">{me.username.slice(0, 1).toUpperCase()}</span>
+                <span className="menu-name">{me.username}</span> ▾
+              </button>
+              {menuOpen && (
+                <>
+                  <div className="menu-backdrop" onClick={() => setMenuOpen(false)} />
+                  <div className="menu-dropdown" role="menu">
+                    <button role="menuitem" onClick={() => openHomeSection("profile")}>👤 Profile</button>
+                    <button role="menuitem" onClick={() => openHomeSection("history")}>🧾 Coin history</button>
+                    <button role="menuitem" onClick={() => openHomeSection("leaderboard")}>🏆 Leaderboard</button>
+                    <button role="menuitem" onClick={() => openHomeSection("public")}>🌍 Public rooms</button>
+                    <button role="menuitem" onClick={() => { setMenuOpen(false); setShowRules(true); }}>📖 How to play</button>
+                    <button role="menuitem" className="menu-danger" onClick={logout}>Log out</button>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <button className="btn ghost small" onClick={() => setShowRules(true)}>Rules</button>
+          )}
         </div>
-      </div>
+      </nav>
 
       {error && <div className="error">{error}</div>}
       {notice && phase !== "table" && <div className="notice">{notice}</div>}
@@ -301,12 +354,23 @@ export default function Home() {
       {/* ---------- home ---------- */}
       {phase === "home" && me && (
         <div className="home-screen">
-          <div className="home-hero">
-            <Logo />
-            <div className="pill hero-pill">🪙 <b>{fmt(me.coins)}</b> coins · {me.username}</div>
+          <div className="home-hero compact">
+            <div className="home-hero-title">Welcome, {me.username} 👋</div>
+            <div className="muted">Pick a table — bots for practice, or friends for the real game.</div>
           </div>
 
-          <div className="grid" style={{ alignItems: "start" }}>
+          <div className="play-tabs" role="tablist" aria-label="Choose how to play">
+            <button role="tab" aria-selected={playTab === "multi"}
+              className={`play-tab ${playTab === "multi" ? "active" : ""}`} onClick={() => setPlayTab("multi")}>
+              👥 Multiplayer
+            </button>
+            <button role="tab" aria-selected={playTab === "bots"}
+              className={`play-tab ${playTab === "bots" ? "active" : ""}`} onClick={() => setPlayTab("bots")}>
+              🤖 Play vs Bots
+            </button>
+          </div>
+
+          {playTab === "bots" ? (
             <div className="card-panel play-panel bots-panel">
               <h3>🤖 Play vs Bots</h3>
               <p className="muted">Instant practice table. Bots play blind, chaal, raise, pack and show — your coins won or lost are saved.</p>
@@ -326,7 +390,7 @@ export default function Home() {
               </div>
               <button className="btn big-btn" disabled={busy} onClick={playBots}>▶ Play vs Bots</button>
             </div>
-
+          ) : (
             <div className="card-panel play-panel">
               <h3>👥 Multiplayer with Friends</h3>
               <label>Players</label>
@@ -352,14 +416,17 @@ export default function Home() {
               <button className="btn big-btn" disabled={busy} onClick={createRoom}>Create room</button>
               <hr className="sep" />
               <label>Join with a room code</label>
-              <input className="field" value={joinCode} onChange={(e) => setJoinCode(e.target.value.toUpperCase())} placeholder="e.g. K7QX2P" maxLength={6} />
-              <button className="btn ghost" style={{ width: "100%" }} disabled={busy || joinCode.length < 4} onClick={() => joinRoom(joinCode)}>Join room</button>
+              <div className="join-row">
+                <input className="field" value={joinCode} onChange={(e) => setJoinCode(e.target.value.toUpperCase())} placeholder="e.g. K7QX2P" maxLength={6} />
+                <button className="btn" disabled={busy || joinCode.length < 4} onClick={() => joinRoom(joinCode)}>Join</button>
+              </div>
             </div>
-          </div>
+          )}
 
-          <div className="grid" style={{ alignItems: "start", marginTop: 16 }}>
-            <div className="card-panel">
-              <h3 className="panel-title">Public rooms</h3>
+          {/* Collapsible sections — collapsed by default to keep home clean */}
+          <Accordion id="home-public" title="🌍 Public rooms" open={openSection === "public"}
+            onToggle={() => setOpenSection(openSection === "public" ? null : "public")}>
+            {!lobby ? <SkeletonRows /> : (<>
               {(!lobby?.publicRooms?.length) && <p className="muted">No public rooms waiting right now. Create one above!</p>}
               {lobby?.publicRooms?.map((r: any) => (
                 <div className="room-row" key={r.code}>
@@ -367,36 +434,57 @@ export default function Home() {
                   <button className="btn small" disabled={busy} onClick={() => joinRoom(r.code)}>Join</button>
                 </div>
               ))}
-            </div>
-            <div className="card-panel">
-              <h3 className="panel-title">Leaderboard</h3>
+            </>)}
+          </Accordion>
+
+          <Accordion id="home-leaderboard" title="🏆 Leaderboard" open={openSection === "leaderboard"}
+            onToggle={() => setOpenSection(openSection === "leaderboard" ? null : "leaderboard")}>
+            {!lobby ? <SkeletonRows /> : (
               <table className="lb"><tbody>
                 {lobby?.leaderboard?.map((p: any, i: number) => (
                   <tr key={p.username}><td>{i + 1}. {p.username}</td><td style={{ textAlign: "right" }}>🪙 {fmt(p.coins)}</td></tr>
                 ))}
               </tbody></table>
-              {lobby?.history?.length > 0 && <>
-                <h3 className="panel-title" style={{ marginTop: 18 }}>Your recent coin history</h3>
-                <table className="lb"><tbody>
-                  {lobby.history.slice(0, 8).map((h: any, i: number) => (
-                    <tr key={i}>
-                      <td className="muted">{h.reason.replaceAll("_", " ")}{h.room ? ` · ${h.room}` : ""}</td>
-                      <td style={{ textAlign: "right", color: h.amount >= 0 ? "#7be495" : "#ff9d9d" }}>
-                        {h.amount >= 0 ? "+" : ""}{fmt(h.amount)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody></table>
-              </>}
-            </div>
-          </div>
+            )}
+          </Accordion>
+
+          <Accordion id="home-history" title="🧾 Your recent coin history" open={openSection === "history"}
+            onToggle={() => setOpenSection(openSection === "history" ? null : "history")}>
+            {!lobby ? <SkeletonRows /> : lobby?.history?.length ? (
+              <table className="lb"><tbody>
+                {lobby.history.slice(0, 12).map((h: any, i: number) => (
+                  <tr key={i}>
+                    <td className="muted">{h.reason.replaceAll("_", " ")}{h.room ? ` · ${h.room}` : ""}</td>
+                    <td style={{ textAlign: "right", color: h.amount >= 0 ? "#7be495" : "#ff9d9d" }}>
+                      {h.amount >= 0 ? "+" : ""}{fmt(h.amount)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody></table>
+            ) : <p className="muted">No coin movements yet. Play a round!</p>}
+          </Accordion>
+
+          <Accordion id="home-profile" title="👤 Profile" open={openSection === "profile"}
+            onToggle={() => setOpenSection(openSection === "profile" ? null : "profile")}>
+            <div className="room-row"><div>Username</div><b>{me.username}</b></div>
+            <div className="room-row"><div>Coin balance</div><b>🪙 {fmt(me.coins)}</b></div>
+            <p className="muted">Virtual coins only — no real money. Your balance is saved between visits.</p>
+            <button className="btn ghost" onClick={logout}>Log out</button>
+          </Accordion>
+
+          <Accordion id="home-rules" title="📖 How to play" open={openSection === "rules"}
+            onToggle={() => setOpenSection(openSection === "rules" ? null : "rules")}>
+            <p className="muted">Every player gets 3 cards. Pay the boot, play blind (half price) or see your cards and play chaal. Raise doubles, pack folds, show decides between the last two. Best hand: Trail &gt; Pure Sequence &gt; Sequence &gt; Colour &gt; Pair &gt; High Card.</p>
+            <button className="btn ghost" onClick={() => setShowRules(true)}>Full rules &amp; hand rankings</button>
+          </Accordion>
         </div>
       )}
 
       {/* ---------- table ---------- */}
       {phase === "table" && me && room && (
         <Table room={room} me={me} busy={busy} now={now} act={act} leave={leaveToHome}
-          copyText={copyText} inviteLink={inviteLink} />
+          copyText={copyText} inviteLink={inviteLink} optimistic={optimistic}
+          onRules={() => setShowRules(true)} />
       )}
 
       {showRules && (
@@ -423,102 +511,202 @@ export default function Home() {
   );
 }
 
-/* ---------------- game table ---------------- */
-function Table({ room, me, busy, now, act, leave, copyText, inviteLink }: any) {
+
+/* ---------------- collapsible home section + skeleton loader ---------------- */
+function Accordion({ id, title, open, onToggle, children }: any) {
+  return (
+    <section className="accordion" id={id}>
+      <button className="accordion-head" aria-expanded={open} onClick={onToggle}>
+        <span>{title}</span><span className="accordion-chevron">{open ? "▲" : "▼"}</span>
+      </button>
+      {open && <div className="accordion-body">{children}</div>}
+    </section>
+  );
+}
+function SkeletonRows() {
+  return (
+    <div className="skeleton-wrap" aria-label="Loading">
+      {[0, 1, 2].map((i) => (
+        <div className="skeleton-row" key={i}>
+          <span className="skeleton-bar wide" /><span className="skeleton-bar narrow" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ---------------- game table (red oval arena) ---------------- */
+const POT_LIMIT = 20000; // mirrors lib/config.ts
+const MAX_BET = 1600; // seen-chaal cap, mirrors lib/config.ts maxChaal
+
+function HostFigure() {
+  // Tasteful CSS/SVG host silhouette behind the table (our own artwork).
+  return (
+    <div className="host-figure" aria-hidden="true">
+      <svg viewBox="0 0 120 150" width="100%" height="100%">
+        <ellipse cx="60" cy="34" rx="21" ry="25" fill="#2b1a22" />
+        <path d="M38 30 Q60 -6 82 30 Q86 74 76 88 L44 88 Q34 74 38 30Z" fill="#3a2230" />
+        <circle cx="60" cy="38" r="15" fill="#e8b48c" />
+        <path d="M45 30 Q60 14 75 30 Q72 18 60 17 Q48 18 45 30Z" fill="#2b1a22" />
+        <path d="M30 150 Q34 96 52 86 L60 104 L68 86 Q86 96 90 150Z" fill="#0e5a63" />
+        <path d="M52 86 L60 104 L68 86 L60 92Z" fill="#e8b48c" />
+        <path d="M36 118 Q48 132 58 134" stroke="#e8b48c" strokeWidth="7" fill="none" strokeLinecap="round" />
+        <path d="M84 118 Q72 132 62 134" stroke="#e8b48c" strokeWidth="7" fill="none" strokeLinecap="round" />
+      </svg>
+      <span className="host-badge">★ HOST</span>
+    </div>
+  );
+}
+
+function Table({ room, me, busy, now, act, leave, copyText, inviteLink, optimistic, onRules }: any) {
   const [showAdmin, setShowAdmin] = useState(false);
+  const [showFeed, setShowFeed] = useState(false);
   const mySeat: Seat | undefined = room.seats.find((s: Seat) => s.playerId === me.id);
   const seated = room.seats.filter((s: Seat) => !s.left);
   const activeCount = room.seats.filter((s: Seat) => !s.packed && !s.left).length;
-  const myTurn = room.status === "playing" && mySeat?.isTurn && !mySeat.packed;
+  const mySeen = Boolean(mySeat?.seen || optimistic?.seen);
+  const myPacked = Boolean(mySeat?.packed || optimistic?.packed);
+  const myTurn = room.status === "playing" && mySeat?.isTurn && !myPacked;
   const chaal = room.currentChaal;
-  const myAmount = mySeat?.seen ? chaal : Math.ceil(chaal / 2);
+  const myAmount = mySeen ? chaal : Math.ceil(chaal / 2);
   const secondsLeft = room.turnDeadline
     ? Math.max(0, Math.ceil((room.turnDeadline - (now - (Date.now() - room.serverNow))) / 1000)) : null;
   const full = seated.length >= room.maxPlayers;
   const isAdmin = room.isAdmin;
   const potAmount = room.status === "finished" ? room.lastPot : room.pot;
 
-  return (
-    <div className="table-screen">
-      <div className="table">
-        <div className="table-rim-text">TEEN PATTI</div>
-        <div className="pot">
-          <div className="sub">
-            {room.mode === "bots" ? "Bot table" : room.isPublic ? "Public room" : "Private room"}
-            {room.locked ? " · 🔒 Locked" : ""} · {room.code}
+  // Opponents (and empty seats) arranged around the oval; I sit bottom-centre.
+  const opponents = room.seats.filter((s: Seat) => s.playerId !== me.id);
+  const emptyCount = Math.max(0, room.maxPlayers - seated.length);
+  const slots: (Seat | null)[] = [...opponents, ...Array.from({ length: emptyCount }, () => null)];
+  const slotPos = (i: number, total: number) => {
+    if (total <= 1) return "pos-top";
+    if (total === 2) return i === 0 ? "pos-top-left" : "pos-top-right";
+    return ["pos-left", "pos-top", "pos-right"][i] ?? "pos-top";
+  };
+
+  const renderSeat = (seat: Seat, posClass: string, isMe: boolean) => {
+    const seen = isMe ? mySeen : seat.seen;
+    const packed = isMe ? myPacked : seat.packed;
+    const winner = room.winnerIds.includes(seat.playerId);
+    const showCards = seat.cards.length > 0 && room.status !== "waiting";
+    return (
+      <div key={seat.playerId}
+        className={`arena-seat ${posClass} ${isMe ? "me" : ""} ${seat.isTurn && room.status === "playing" ? "turn" : ""} ${winner ? "winner" : ""} ${packed ? "packed" : ""}`}>
+        {winner && <div className="crown">👑</div>}
+        <div className="seat-top">
+          <div className="avatar-wrap">
+            <div className={`avatar ${seat.isBot ? "bot" : ""}`}>
+              {seat.isBot ? "🤖" : seat.username.slice(0, 1).toUpperCase()}
+            </div>
+            {room.status === "playing" && !packed && !seat.left && (
+              <span className={`state-pill ${seen ? "seen" : "blind"}`}>{seen ? "Seen" : "Blind"}</span>
+            )}
+            {packed && !seat.left && room.status === "playing" && <span className="state-pill packed-pill">Packed</span>}
+            {seat.isDealer && room.status !== "waiting" && <span className="dealer-badge" title="Dealer">D</span>}
+            {seat.isAdmin && <span className="admin-star" title="Table admin">★</span>}
           </div>
-          <div className="sub">{room.status === "waiting" ? "Waiting room" : `Round ${room.round} · Pot`}</div>
-          <div className="pot-row">
-            <Chips amount={potAmount} label={`Pot ${fmt(potAmount)}`} />
-            <div className="amount">🪙 {fmt(potAmount)}</div>
-          </div>
-          <div className="sub">
-            Boot {room.boot}{room.nextBoot ? ` → ${room.nextBoot} next round` : ""} · Chaal {chaal} · Blind {Math.ceil(chaal / 2)}
-          </div>
-          {room.status === "playing" && secondsLeft !== null && (
-            <div className="timerbar"><div style={{ width: `${Math.min(100, (secondsLeft / 30) * 100)}%` }} /></div>
+          {showCards && (
+            <div className={`fan-hand ${isMe ? "my-hand" : ""} ${isMe && seen ? "flip-in" : ""}`}
+              key={`${room.round}-${seat.playerId}-${isMe && seen ? "seen" : "blind"}`}>
+              {seat.cards.map((c: CardT, i: number) => (
+                <div key={`${room.round}-${i}`} className={`fan-slot f${i}`}>
+                  <PlayingCard card={c} faceDown={!c} small={isMe} delay={i * 0.09} />
+                </div>
+              ))}
+            </div>
           )}
         </div>
-
-        {room.status === "finished" && room.winnerIds.length > 0 && (
-          <div className="winner-banner" key={`win-${room.round}`}>
-            👑 {room.seats.filter((s: Seat) => room.winnerIds.includes(s.playerId)).map((s: Seat) => s.username).join(" & ")}
-            {" "}wins {fmt(room.lastPot)} coins!
+        <div className="name-plate">
+          <div className="plate-name">{seat.username}{isMe ? " (you)" : ""}{seat.isBot ? " · Bot" : ""}</div>
+          <div className="plate-coins">
+            {seat.contribution > 0 && room.status !== "waiting" && !seen && (
+              <span className="blind-badge" title="Blind bet">B</span>
+            )}
+            🪙 {fmt(seat.coins)}
+            {seat.contribution > 0 && room.status !== "waiting" && (
+              <span className="plate-bet"> · bet {fmt(seat.contribution)}</span>
+            )}
           </div>
-        )}
-
-        <div className="seats">
-          {room.seats.map((seat: Seat, seatIdx: number) => {
-            const isMe = seat.playerId === me.id;
-            const winner = room.winnerIds.includes(seat.playerId);
-            return (
-              <div key={seat.playerId}
-                className={`seat ${seat.isTurn ? "turn" : ""} ${winner ? "winner" : ""} ${seat.packed ? "packed" : ""} ${isMe ? "me" : ""}`}>
-                {winner && <div className="crown">👑</div>}
-                <div className={`avatar ${seat.isBot ? "bot" : ""}`}>{seat.isBot ? "🤖" : seat.username.slice(0, 1).toUpperCase()}</div>
-                <div className="name">{seat.username}{isMe ? " (you)" : ""}</div>
-                <div className="coins">🪙 {fmt(seat.coins)}</div>
-                <div className="badges">
-                  {seat.isAdmin && <span className="badge admin">★ Admin</span>}
-                  {seat.isBot && <span className="badge bot-badge">Bot</span>}
-                  {seat.isDealer && room.status !== "waiting" && <span className="badge">Dealer</span>}
-                  {room.status === "playing" && !seat.packed && !seat.left &&
-                    <span className={`badge ${seat.seen ? "" : "blind"}`}>{seat.seen ? "Seen" : "Blind"}</span>}
-                  {seat.packed && !seat.left && <span className="badge">Packed</span>}
-                  {seat.left && <span className="badge">Left</span>}
-                  {seat.allIn && !seat.packed && <span className="badge">All-in</span>}
-                  {seat.isTurn && <span className="badge turn-badge">{isMe ? "Your turn" : "Playing"}{secondsLeft !== null ? ` · ${secondsLeft}s` : ""}</span>}
-                </div>
-                <div className={`hand ${isMe && seat.seen ? "flip-in" : ""}`} key={`${room.round}-${seat.playerId}-${isMe && seat.seen ? "seen" : "blind"}`}>
-                  {seat.cards.length === 0
-                    ? <span className="muted">Waiting…</span>
-                    : seat.cards.map((c: CardT, i: number) => (
-                        <PlayingCard key={`${room.round}-${i}`} card={c} faceDown={!c}
-                          delay={seatIdx * 0.12 + i * 0.09} />
-                      ))}
-                </div>
-                {seat.handName && <div className="hand-name">{seat.handName}</div>}
-                {seat.contribution > 0 && room.status !== "waiting" && (
-                  <div className="bet-row"><Chips amount={seat.contribution} /><span className="muted">bet {fmt(seat.contribution)}</span></div>
-                )}
-              </div>
-            );
-          })}
-          {Array.from({ length: Math.max(0, room.maxPlayers - seated.length) }).map((_, i) => (
-            <div key={`empty-${i}`} className="seat empty">
-              <div className="avatar ghost-avatar">?</div>
-              <div className="name">Empty seat</div>
-              <div className="muted">Waiting for a friend…</div>
-              {isAdmin && room.status !== "playing" && (
-                <button className="btn ghost small" disabled={busy} onClick={() => act("admin_add_bot")}>+ Add bot</button>
-              )}
-            </div>
-          ))}
         </div>
-        <div className="message" key={room.message}>{room.message}</div>
+        <div className="seat-badges">
+          {seat.left && <span className="badge">Left</span>}
+          {seat.allIn && !packed && room.status === "playing" && <span className="badge">All-in</span>}
+          {seat.isTurn && room.status === "playing" && (
+            <span className="badge turn-badge">{isMe ? "Your turn" : "Playing"}{secondsLeft !== null ? ` · ${secondsLeft}s` : ""}</span>
+          )}
+          {seat.handName && <span className="badge hand-badge">{seat.handName}</span>}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="table-screen">
+      <div className="arena">
+        <div className="arena-room">
+          <HostFigure />
+          <div className="oval-table">
+            <div className="table-watermark">TEEN PATTI</div>
+            <div className="pot-pill" title="Pot">
+              <span className="pot-coins" aria-hidden="true">🪙</span> {fmt(potAmount)}
+            </div>
+            <div className="pot-sub">
+              {room.mode === "bots" ? "Bot table" : room.isPublic ? "Public room" : "Private room"}
+              {room.locked ? " · 🔒 Locked" : ""} · {room.code}
+              {room.status === "playing" ? ` · Round ${room.round}` : room.status === "waiting" ? " · Waiting" : " · Round over"}
+            </div>
+            {room.status === "playing" && secondsLeft !== null && (
+              <div className="timerbar arena-timer"><div style={{ width: `${Math.min(100, (secondsLeft / 30) * 100)}%` }} /></div>
+            )}
+            {room.status === "finished" && room.winnerIds.length > 0 && (
+              <div className="winner-banner arena-winner" key={`win-${room.round}`}>
+                👑 {room.seats.filter((s: Seat) => room.winnerIds.includes(s.playerId)).map((s: Seat) => s.username).join(" & ")}
+                {" "}wins {fmt(room.lastPot)} coins!
+              </div>
+            )}
+          </div>
+
+          {slots.map((seat, i) => seat
+            ? renderSeat(seat, slotPos(i, slots.length), false)
+            : (
+              <div key={`empty-${i}`} className={`arena-seat ${slotPos(i, slots.length)} empty-seat`}>
+                <button className="invite-seat" disabled={busy}
+                  onClick={() => copyText(inviteLink, "Invite link copied — send it to your friends!")}
+                  aria-label="Invite a friend to this seat" title="Invite a friend">
+                  <span className="invite-icon">👤+</span>
+                </button>
+                <div className="name-plate empty-plate">
+                  <div className="plate-name">Invite friend</div>
+                  {isAdmin && room.status !== "playing" && (
+                    <button className="btn ghost small" disabled={busy} onClick={() => act("admin_add_bot")}>+ Add bot</button>
+                  )}
+                </div>
+              </div>
+            ))}
+          {mySeat && renderSeat(mySeat, "pos-bottom", true)}
+
+          <div className="side-buttons left">
+            <button className="round-btn" disabled={busy} onClick={leave} aria-label="Leave table" title="Leave table">‹</button>
+            <button className="round-btn" onClick={onRules} aria-label="Rules and hand rankings" title="Rules">🏆</button>
+            <button className="round-btn" onClick={() => setShowFeed((v) => !v)} aria-label="Table messages" title="Table messages">💬</button>
+          </div>
+          <div className="side-buttons right">
+            <button className="round-btn gift" onClick={() => copyText(inviteLink, "Invite link copied — send it to your friends!")}
+              aria-label="Copy invite link" title="Invite friends">🎁</button>
+          </div>
+        </div>
+
+        <div className="table-message" key={room.message}>{room.message}</div>
+        <div className="info-bar">
+          <span>Boot Value: <b>{fmt(room.boot)}</b>{room.nextBoot ? ` → ${fmt(room.nextBoot)}` : ""}</span>
+          <span>Pot Limit: <b>{fmt(POT_LIMIT)}</b></span>
+          <span>Max Bet: <b>{fmt(MAX_BET)}</b></span>
+          <span>Chaal: <b>{fmt(chaal)}</b> · Blind: <b>{fmt(Math.ceil(chaal / 2))}</b></span>
+        </div>
       </div>
 
-      {room.feed?.length > 0 && (
+      {(showFeed || room.status !== "playing") && room.feed?.length > 0 && (
         <div className="feed">
           {[...room.feed].slice(-4).reverse().map((f: any) => <div key={f.id} className="feed-item">{f.text}</div>)}
         </div>
@@ -540,20 +728,20 @@ function Table({ room, me, busy, now, act, leave, copyText, inviteLink }: any) {
         </div>
       )}
 
-      {room.status === "playing" && mySeat && !mySeat.packed && !mySeat.left && (
+      {room.status === "playing" && mySeat && !myPacked && !mySeat.left && (
         <div className="controls action-bar">
-          {!mySeat.seen && <button className="btn see-btn" disabled={busy} onClick={() => act("see")}>👁 See cards</button>}
+          {!mySeen && <button className="btn see-btn" disabled={busy} onClick={() => act("see")}>👁 See cards</button>}
           {myTurn && <>
-            <button className="btn" disabled={busy} onClick={() => act("chaal")}>{mySeat.seen ? "Chaal" : "Blind"} · {fmt(myAmount)}</button>
-            <button className="btn" disabled={busy || chaal >= 1600} onClick={() => act("raise")}>Raise ×2</button>
+            <button className="btn" disabled={busy} onClick={() => act("chaal")}>{mySeen ? "Chaal" : "Blind"} · {fmt(myAmount)}</button>
+            <button className="btn" disabled={busy || chaal >= MAX_BET} onClick={() => act("raise")}>Raise ×2</button>
             {activeCount === 2 && <button className="btn" disabled={busy} onClick={() => act("show")}>Show · {fmt(myAmount)}</button>}
-            {activeCount > 2 && mySeat.seen && <button className="btn ghost" disabled={busy} onClick={() => act("sideshow")}>Side show</button>}
+            {activeCount > 2 && mySeen && <button className="btn ghost" disabled={busy} onClick={() => act("sideshow")}>Side show</button>}
             <button className="btn danger" disabled={busy} onClick={() => act("pack")}>Pack</button>
           </>}
           {!myTurn && <span className="muted">Waiting for {room.seats.find((s: Seat) => s.isTurn)?.username ?? "…"} to play…</span>}
         </div>
       )}
-      {room.status === "playing" && mySeat?.packed && !mySeat.left &&
+      {room.status === "playing" && myPacked && mySeat && !mySeat.left &&
         <p className="center muted">You packed this round. Watching the table…</p>}
 
       {room.status === "finished" && (

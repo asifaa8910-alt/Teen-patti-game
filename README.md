@@ -22,11 +22,22 @@ room, make it public/private, reset a round with full refunds, transfer
 admin, and start rounds. Non-admins never see the panel and the server
 rejects admin actions from anyone else.
 
-English UI only, responsive, realistic cards (corner ranks, pips, face cards,
-patterned backs), green felt oval table with wood/gold rim, chip stacks for
-the pot and bets, dealing/flip/chip animations, turn highlight + timer,
-winner celebration, table feed and toasts. Animations respect
-`prefers-reduced-motion` and never replay on a background poll.
+English UI only, responsive and mobile-first. The home screen has a top
+navbar (logo, coin balance, profile dropdown menu), **Multiplayer / Play vs
+Bots tabs**, and collapsible sections for public rooms, leaderboard, coin
+history, profile and rules — collapsed by default so the play area stays
+clean, with skeleton loaders while lobby data loads. The table is a deep-red
+casino arena: large red oval felt with dark padded rim and a TEEN PATTI
+watermark, host figure at the top, players seated around the oval with
+circular avatars, Blind/Seen pills, dealer badge, dark name plates showing
+coins and bets (green **B** badge for a blind bet), fanned red-back cards
+for opponents, your cards large at the bottom centre, gold pot pill, an
+invite button on empty seats, side round buttons (leave/rules/messages),
+and a bottom info bar (Boot Value · Pot Limit · Max Bet · Chaal/Blind).
+Realistic cards (corner ranks, pips, face cards, patterned backs),
+dealing/flip animations, turn highlight + timer, winner celebration, table
+feed and toasts. Animations respect `prefers-reduced-motion` and never
+replay on a background poll.
 
 Virtual coins only — no real money, no payments.
 
@@ -55,6 +66,32 @@ Virtual coins only — no real money, no payments.
   rows, so balances can't go negative or be double-spent.
 - **Auth**: username + password (bcrypt hashing), signed JWT in an httpOnly
   cookie (`AUTH_SECRET`).
+- **Rate limiting** (`lib/ratelimit.ts`): auth endpoints 10/min per
+  IP+username, room creation 10/min per player, join-by-code 30/min, room
+  actions 60/min per player; over-limit requests get HTTP 429 with a
+  `Retry-After` header. Room/lobby **polling GETs are not limited**.
+  Buckets are in-memory per server instance — on Vercel hobby each function
+  instance counts separately, so limits are approximate across instances
+  (fine for stopping casual spam/brute-force at this scale; move to
+  Redis/Upstash for strict global limits).
+- **Timeouts**: the client `api()` helper aborts after 10s with a friendly
+  error; the Postgres pool uses 5s connection timeout and 10s
+  query/statement timeouts so a stuck database can't hang requests.
+- **Security headers** (`next.config.mjs`): `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy`, and a restrictive
+  `Permissions-Policy`. A strict CSP is deliberately not set yet — Next.js
+  injects inline scripts/styles, so a naive CSP would break the app; a
+  nonce-based CSP is the safe follow-up.
+- **Optimistic UI (safe parts only)**: See Cards flips and Pack dims
+  immediately, then reconciles with the server response and rolls back on
+  error. Coins and pot are never shown optimistically.
+- **Deliberately not added at current scale**: Redis caching, background
+  queues and circuit breakers — the app is one Next.js service + Postgres
+  with no heavy background work, so they would add cost/complexity without
+  benefit yet. Revisit if traffic grows. **Backups**: Neon keeps automatic
+  point-in-time backups/branching on its plans (check your Neon plan's
+  retention). **Rollback**: Vercel keeps previous deployments — use
+  Deployments → ⋯ → Promote/Rollback to instantly revert a bad release.
 - **Real-time sync**: serverless functions (Vercel / AWS Amplify) can't hold
   Socket.IO websocket connections, so the client **polls the room state
   every 0.9 seconds** and updates the table. The room version only changes
@@ -199,7 +236,8 @@ migrations/*.sql        Idempotent table creation for Amplify Postgres
 lib/service.ts          Room create/join/bot-table/action service layer
 lib/auth.ts             Password hashing + JWT cookie sessions
 lib/config.ts           Boot options, limits, initial coins, admin grant cap
-tests/*.test.mjs        Unit tests: engine, admin grants/controls, bots (npm test)
+lib/ratelimit.ts        In-memory rate limiter (auth/rooms/actions) + client IP
+tests/*.test.mjs        Unit tests: engine, admin grants/controls, bots, rate limiter (npm test)
 ```
 
 ## Known limits

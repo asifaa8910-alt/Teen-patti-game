@@ -50,9 +50,17 @@ function getPool(): Promise<Pool> {
         // Dynamic import so local / in-memory / DATABASE_URL mode never
         // loads the Amplify SDK (and never breaks if it is absent).
         const { createDatabaseConnector } = await import("@aws-amplifygen3/db-js");
-        return new Pool(await createDatabaseConnector().pgConfig());
+        return new Pool({
+          ...(await createDatabaseConnector().pgConfig()),
+          max: 5, connectionTimeoutMillis: 5000,
+          query_timeout: 10000, statement_timeout: 10000, idleTimeoutMillis: 30000,
+        });
       }
-      return new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+      return new Pool({
+        connectionString: process.env.DATABASE_URL, max: 5,
+        connectionTimeoutMillis: 5000, // fail fast instead of hanging a request
+        query_timeout: 10000, statement_timeout: 10000, idleTimeoutMillis: 30000,
+      });
     })();
     // Don't cache a failed pool creation (e.g. a transient token error):
     // the next request should retry instead of failing forever.
