@@ -19,19 +19,51 @@ export interface Store {
     fn: (state: RoomState, balances: Balances, txs: Tx[]) => T): Promise<{ result: T; duplicate: boolean } | null>;
 }
 
-const usePg = Boolean(process.env.DATABASE_URL);
+/* Database selection, in priority order:
+   (a) AWS Amplify Gen 3 backend Postgres — when the Amplify backend env is
+       present, credentials come from @aws-amplifygen3/db-js (short-lived
+       tokens minted per connection); there is no DATABASE_URL on Amplify.
+   (b) DATABASE_URL — any other Postgres (Neon, local, Vercel, ...).
+   (c) Neither — in-memory dev fallback below. */
+function isLoopbackBackendUrl(): boolean {
+  const url = process.env.AMPLIFY_BACKEND_URL;
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname;
+    return host === "localhost" || host.endsWith(".localhost") ||
+      host.startsWith("127.") || host === "::1" || host === "0.0.0.0";
+  } catch { return false; }
+}
+const useAmplifyDb = Boolean(
+  process.env.AMPLIFY_BACKEND_BRANCH_ARN ||
+  process.env.AMPLIFY_DATABASE_HOST ||
+  isLoopbackBackendUrl());
+const usePg = useAmplifyDb || Boolean(process.env.DATABASE_URL);
 
 /* ---------------- Postgres implementation ---------------- */
-let pool: Pool | null = null;
+let poolPromise: Promise<Pool> | null = null;
 let schemaReady: Promise<void> | null = null;
-function getPool(): Pool {
-  if (!pool) pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
-  return pool;
+function getPool(): Promise<Pool> {
+  if (!poolPromise) {
+    poolPromise = (async () => {
+      if (useAmplifyDb) {
+        // Dynamic import so local / in-memory / DATABASE_URL mode never
+        // loads the Amplify SDK (and never breaks if it is absent).
+        const { createDatabaseConnector } = await import("@aws-amplifygen3/db-js");
+        return new Pool(await createDatabaseConnector().pgConfig());
+      }
+      return new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+    })();
+    // Don't cache a failed pool creation (e.g. a transient token error):
+    // the next request should retry instead of failing forever.
+    poolPromise.catch(() => { poolPromise = null; });
+  }
+  return poolPromise;
 }
 async function ensureSchema(client?: PoolClient): Promise<void> {
   if (!schemaReady) {
     schemaReady = (async () => {
-      const q = client ?? getPool();
+      const q = client ?? (await getPool());
       await q.query(`
         CREATE TABLE IF NOT EXISTS players (
           id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
@@ -56,34 +88,34 @@ const pgStore: Store = {
   async createPlayer(username, passwordHash) {
     await ensureSchema();
     const id = randomUUID();
-    const res = await getPool().query(
+    const res = await (await getPool()).query(
       `INSERT INTO players (id, username, password_hash, coins) VALUES ($1,$2,$3,$4)
        ON CONFLICT (username) DO NOTHING RETURNING *`,
       [id, username, passwordHash, CONFIG.initialCoins]);
     if (!res.rows[0]) return null;
-    await getPool().query(
+    await (await getPool()).query(
       `INSERT INTO coin_transactions (player_id, room_id, amount, reason) VALUES ($1,NULL,$2,'welcome_bonus')`,
       [id, CONFIG.initialCoins]);
     return rowToPlayer(res.rows[0]);
   },
   async getPlayerByUsername(username) {
     await ensureSchema();
-    const res = await getPool().query(`SELECT * FROM players WHERE username=$1`, [username]);
+    const res = await (await getPool()).query(`SELECT * FROM players WHERE username=$1`, [username]);
     return res.rows[0] ? rowToPlayer(res.rows[0]) : null;
   },
   async getPlayerById(id) {
     await ensureSchema();
-    const res = await getPool().query(`SELECT * FROM players WHERE id=$1`, [id]);
+    const res = await (await getPool()).query(`SELECT * FROM players WHERE id=$1`, [id]);
     return res.rows[0] ? rowToPlayer(res.rows[0]) : null;
   },
   async leaderboard() {
     await ensureSchema();
-    const res = await getPool().query(`SELECT username, coins FROM players ORDER BY coins DESC LIMIT 10`);
+    const res = await (await getPool()).query(`SELECT username, coins FROM players ORDER BY coins DESC LIMIT 10`);
     return res.rows.map((r: any) => ({ username: r.username, coins: Number(r.coins) }));
   },
   async history(playerId) {
     await ensureSchema();
-    const res = await getPool().query(
+    const res = await (await getPool()).query(
       `SELECT amount, reason, room_id, created_at FROM coin_transactions
        WHERE player_id=$1 ORDER BY id DESC LIMIT 12`, [playerId]);
     return res.rows.map((r: any) => ({
@@ -93,7 +125,7 @@ const pgStore: Store = {
   },
   async createRoom(state) {
     await ensureSchema();
-    const res = await getPool().query(
+    const res = await (await getPool()).query(
       `INSERT INTO rooms (id, code, max_players, is_public, status, state, version)
        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (code) DO NOTHING RETURNING id`,
       [randomUUID(), state.code, state.maxPlayers, state.isPublic, state.status, JSON.stringify(state), state.version]);
@@ -101,18 +133,18 @@ const pgStore: Store = {
   },
   async listPublicRooms() {
     await ensureSchema();
-    const res = await getPool().query(
+    const res = await (await getPool()).query(
       `SELECT state FROM rooms WHERE is_public=true AND status='waiting' ORDER BY created_at DESC LIMIT 20`);
     return res.rows.map((r: any) => r.state as RoomState);
   },
   async getRoom(code) {
     await ensureSchema();
-    const res = await getPool().query(`SELECT state FROM rooms WHERE code=$1`, [code]);
+    const res = await (await getPool()).query(`SELECT state FROM rooms WHERE code=$1`, [code]);
     return res.rows[0] ? (res.rows[0].state as RoomState) : null;
   },
   async withRoom(code, actionId, fn) {
     await ensureSchema();
-    const client = await getPool().connect();
+    const client = await (await getPool()).connect();
     try {
       await client.query("BEGIN");
       if (actionId) {
@@ -160,9 +192,10 @@ const pgStore: Store = {
   },
 };
 
-/* ---------------- In-memory dev fallback (DATABASE_URL unset) ----------------
+/* ---------------- In-memory dev fallback (no Amplify DB / DATABASE_URL) ----------------
    DEV ONLY: state lives in this process and is lost on restart / not shared
-   between serverless instances. Set DATABASE_URL for real multiplayer. */
+   between serverless instances. Use Amplify Postgres or DATABASE_URL for
+   real multiplayer. */
 interface MemDb { players: Map<string, Player>; rooms: Map<string, RoomState>; actions: Set<string>; txs: any[] }
 const g = globalThis as any;
 const mem: MemDb = g.__teenPattiMem ?? (g.__teenPattiMem = { players: new Map(), rooms: new Map(), actions: new Set(), txs: [] });
@@ -242,3 +275,4 @@ const memStore: Store = {
 
 export const store: Store = usePg ? pgStore : memStore;
 export const usingPostgres = usePg;
+export const usingAmplifyDb = useAmplifyDb;

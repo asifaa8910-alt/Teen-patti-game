@@ -1,4 +1,4 @@
-# Teen Patti — Multiplayer (Next.js + Postgres, deployable on Vercel)
+# Teen Patti — Multiplayer (Next.js + Postgres, deployable on AWS Amplify Gen 3 / Vercel)
 
 A real multiplayer Teen Patti web game with a realistic casino table. It opens
 with an **animated logo landing page**, asks for your **username** (then your
@@ -39,9 +39,18 @@ Virtual coins only — no real money, no payments.
   showdown, every bet is validated against turn order and balance, duplicate
   action ids are rejected (idempotency), and every coin movement is recorded
   in `coin_transactions`.
-- **Postgres** (`lib/store.ts`) via `DATABASE_URL` and the `pg` package.
-  Tables (`players`, `rooms`, `coin_transactions`, `processed_actions`) are
-  created automatically on first use. Room actions run in a database
+- **Postgres** (`lib/store.ts`) via the `pg` package, selected in this
+  order: (a) **AWS Amplify Gen 3 managed Postgres** — when the Amplify
+  backend env is present (`AMPLIFY_BACKEND_BRANCH_ARN` /
+  `AMPLIFY_DATABASE_HOST`, or a loopback `AMPLIFY_BACKEND_URL` under
+  `aws amplifygen3 local run`), credentials come from
+  `@aws-amplifygen3/db-js` (`createDatabaseConnector().pgConfig()`,
+  short-lived tokens per connection; there is **no `DATABASE_URL`** on
+  Amplify); (b) `DATABASE_URL` for any other Postgres (Neon, local,
+  Vercel); (c) an in-memory dev fallback. Tables (`players`, `rooms`,
+  `coin_transactions`, `processed_actions`) are created automatically on
+  first use and also declared idempotently in
+  `migrations/0001_create_teen_patti_tables.sql`. Room actions run in a database
   transaction with `SELECT ... FOR UPDATE` row locks on the room and player
   rows, so balances can't go negative or be double-spent.
 - **Auth**: username + password (bcrypt hashing), signed JWT in an httpOnly
@@ -57,10 +66,11 @@ Virtual coins only — no real money, no payments.
   server-side, one paced action per poll, with a 5,000-coin table stack that
   refills between rounds. Bot seats can also fill empty multiplayer seats
   (admin: "Add bot").
-- **Local dev fallback**: if `DATABASE_URL` is unset, an in-memory store is
-  used so `npm run dev` works with zero setup. **Dev only** — data is lost on
-  restart and not shared between serverless instances. Always set
-  `DATABASE_URL` in production.
+- **Local dev fallback**: if neither the Amplify backend env nor
+  `DATABASE_URL` is set, an in-memory store is used so `npm run dev` works
+  with zero setup. **Dev only** — data is lost on restart and not shared
+  between serverless instances. In production use Amplify Postgres or set
+  `DATABASE_URL`.
 
 ## Game rules implemented
 
@@ -81,7 +91,7 @@ Virtual coins only — no real money, no payments.
 ```bash
 npm install
 npm test        # unit tests (hand evaluator, deck, betting, pot split) — no DB needed
-npm run dev     # http://localhost:3000  (in-memory store if DATABASE_URL unset)
+npm run dev     # http://localhost:3000  (in-memory store if no Amplify DB / DATABASE_URL)
 ```
 
 To test with Postgres locally, copy `.env.example` to `.env.local` and fill in
@@ -91,8 +101,9 @@ To test with Postgres locally, copy `.env.example` to `.env.local` and fill in
 
 | Variable | Required | What it is |
 |---|---|---|
-| `DATABASE_URL` | Yes, in production | Postgres connection string |
-| `AUTH_SECRET` | Yes, in production | Long random secret for signing login cookies (`openssl rand -hex 32`) |
+| `AUTH_SECRET` | Yes, in production | Long random secret for signing login cookies (`openssl rand -hex 32`). On Amplify set it as a secret variable (see below); never commit it |
+| `DATABASE_URL` | Only outside Amplify | Postgres connection string (Neon/local/Vercel). **Not used on Amplify Gen 3** — its managed Postgres is reached via `@aws-amplifygen3/db-js` |
+| `AMPLIFY_BACKEND_BRANCH_ARN`, `AMPLIFY_DATABASE_HOST`, … | Set by Amplify | Injected by the Amplify Gen 3 backend deployment; presence of these switches `lib/store.ts` to the Amplify Postgres. Do not set them by hand |
 
 ### Get a free Postgres
 
@@ -127,13 +138,51 @@ git push -u origin main
    private room and sends the **invite link** (`https://your-app/?room=CODE`)
    or the 6-letter room code; friends open it, log in, and join the table.
 
-## Deploy on AWS Amplify (alternative)
+## Deploy on AWS Amplify Gen 3
 
-The same app deploys on **AWS Amplify (Gen 3)**: connect the GitHub repo,
-framework **Next.js**, and set the same environment variables
-(`DATABASE_URL` — Amplify's managed Postgres or Neon — and `AUTH_SECRET`).
-No code changes are needed; sync uses polling, which works on serverless
-hosting.
+This repo is already initialised for Amplify Gen 3 fullstack
+(`amplify.jsonc` with the Next.js adapter + backend config, `migrations/`,
+and the `@aws-amplifygen3/*` packages). Amplify Gen 3 bundles hosting with
+a **managed PostgreSQL database**: server code does **not** use a
+`DATABASE_URL`; `lib/store.ts` detects the Amplify backend env and builds
+its `pg` pool from `@aws-amplifygen3/db-js`
+(`createDatabaseConnector().pgConfig()`), which mints short-lived database
+credentials per connection. The app's own username/password auth is kept
+(the Amplify backend auth config is present but unused by the game).
+
+```bash
+aws login                     # sign in to your AWS account
+# (already done in this repo; only needed on a fresh checkout)
+aws amplifygen3 local init --type fullstack --app teen-patti-game
+
+# Set the login-cookie secret per environment (generate one first with
+# `openssl rand -hex 32`; never commit it):
+aws amplifygen3 var set AUTH_SECRET --secret -e preview
+aws amplifygen3 var set AUTH_SECRET --secret -e production
+
+# First deploy to the preview environment, check the URL it prints,
+# register two accounts and smoke-test a room, then deploy production:
+aws amplifygen3 deploy --env preview
+aws amplifygen3 deploy --env production
+```
+
+To deploy from GitHub instead of the local folder, connect the repository
+to the app (`aws amplifygen3 app edit --git …`, or the Amplify console's
+Git integration) so pushes to `main` build and deploy automatically.
+
+Region: Amplify Gen 3 is available in Asia Pacific (Mumbai). Pick the
+region the usual AWS CLI way — set `AWS_REGION=ap-south-1` (or pass
+`--region ap-south-1` where the command accepts it) before the first
+deploy, so the app and its database are created in Mumbai for low latency
+in India.
+
+Notes:
+
+- `.secrets/`, `amplify.local.json` and `.amplify/` are gitignored local
+  state from `local init` — never commit them.
+- Preview and production have separate databases, so test accounts/coins
+  created on preview do not carry over to production.
+- Sync uses 0.9s polling, which works on Amplify's serverless hosting.
 
 ## Project structure
 
@@ -144,7 +193,9 @@ lib/cards.ts            Deck, secure shuffle, hand evaluator + tie-breaks
 lib/betting.ts          Blind/chaal amounts, raise, pot splitting
 lib/bots.ts             Bot decisions (own cards + public info only)
 lib/engine.ts           Server engine: turns, betting, showdown, timer, admin controls
-lib/store.ts            Postgres store (+ in-memory dev fallback), coin history
+lib/store.ts            Postgres store (Amplify db-js / DATABASE_URL / in-memory dev), coin history
+amplify.jsonc           Amplify Gen 3 app + backend config (Next.js adapter)
+migrations/*.sql        Idempotent table creation for Amplify Postgres
 lib/service.ts          Room create/join/bot-table/action service layer
 lib/auth.ts             Password hashing + JWT cookie sessions
 lib/config.ts           Boot options, limits, initial coins, admin grant cap
