@@ -64,6 +64,23 @@ async function ensureSchema(client?: PoolClient): Promise<void> {
 }
 const rowToPlayer = (r: any): Player => ({ id: r.id, username: r.username, passwordHash: r.password_hash, coins: Number(r.coins) });
 
+/** One-time repair for the join-room bug that wiped new users to 0 coins:
+ *  balance 0 + only the welcome_bonus transaction (never played) -> restore.
+ *  Atomic UPDATE, so concurrent logins cannot double-restore. */
+async function restoreWipedWelcome(row: any): Promise<any> {
+  if (!row || Number(row.coins) !== 0) return row;
+  const res = await (await getPool()).query(
+    `UPDATE players SET coins=$2 WHERE id=$1 AND coins=0
+       AND (SELECT count(*) FROM coin_transactions WHERE player_id=$1) = 1
+       AND EXISTS (SELECT 1 FROM coin_transactions WHERE player_id=$1 AND reason='welcome_bonus')
+     RETURNING *`, [row.id, CONFIG.initialCoins]);
+  if (!res.rows[0]) return row;
+  await (await getPool()).query(
+    `INSERT INTO coin_transactions (player_id, room_id, amount, reason) VALUES ($1,NULL,$2,'welcome_restore')`,
+    [row.id, CONFIG.initialCoins]);
+  return res.rows[0];
+}
+
 const pgStore: Store = {
   async createPlayer(username, passwordHash) {
     await ensureSchema();
@@ -81,12 +98,12 @@ const pgStore: Store = {
   async getPlayerByUsername(username) {
     await ensureSchema();
     const res = await (await getPool()).query(`SELECT * FROM players WHERE username=$1`, [username]);
-    return res.rows[0] ? rowToPlayer(res.rows[0]) : null;
+    return res.rows[0] ? rowToPlayer(await restoreWipedWelcome(res.rows[0])) : null;
   },
   async getPlayerById(id) {
     await ensureSchema();
     const res = await (await getPool()).query(`SELECT * FROM players WHERE id=$1`, [id]);
-    return res.rows[0] ? rowToPlayer(res.rows[0]) : null;
+    return res.rows[0] ? rowToPlayer(await restoreWipedWelcome(res.rows[0])) : null;
   },
   async leaderboard() {
     await ensureSchema();
@@ -162,7 +179,10 @@ const pgStore: Store = {
       // Only bump the version when something actually changed, so client
       // polling never replays animations or flickers on a no-op fetch.
       const stateChanged = JSON.stringify(state) !== beforeState;
-      const changedBalances = [...balances].filter(([id, c]) => beforeBalances.get(id) !== c);
+      // Only balances loaded from the DB at transaction start may be written
+      // back. A balance added mid-transaction (e.g. a room joiner) has no
+      // known DB value and must never overwrite the stored one.
+      const changedBalances = [...balances].filter(([id, c]) => beforeBalances.has(id) && beforeBalances.get(id) !== c);
       if (stateChanged || changedBalances.length) state.version += 1;
       // Lean writes: only rows that actually changed (a no-op poll that
       // reached here writes nothing at all).
@@ -200,6 +220,13 @@ function memLock<T>(fn: () => T): Promise<T> {
   memQueue = run.catch(() => {});
   return run;
 }
+function restoreWipedWelcomeMem(p: Player) {
+  const txs = mem.txs.filter((x: any) => x.playerId === p.id);
+  if (p.coins === 0 && txs.length === 1 && txs[0].reason === "welcome_bonus") {
+    p.coins = CONFIG.initialCoins;
+    mem.txs.push({ playerId: p.id, amount: CONFIG.initialCoins, reason: "welcome_restore", room: null, at: new Date().toISOString() });
+  }
+}
 const memStore: Store = {
   async createPlayer(username, passwordHash) {
     return memLock(() => {
@@ -212,9 +239,14 @@ const memStore: Store = {
   },
   async getPlayerByUsername(username) {
     const p = [...mem.players.values()].find((x) => x.username === username);
+    if (p) restoreWipedWelcomeMem(p);
     return p ? { ...p } : null;
   },
-  async getPlayerById(id) { const p = mem.players.get(id); return p ? { ...p } : null; },
+  async getPlayerById(id) {
+    const p = mem.players.get(id);
+    if (p) restoreWipedWelcomeMem(p);
+    return p ? { ...p } : null;
+  },
   async leaderboard() {
     return [...mem.players.values()].sort((a, b) => b.coins - a.coins).slice(0, 10)
       .map((p) => ({ username: p.username, coins: p.coins }));
@@ -260,7 +292,10 @@ const memStore: Store = {
         if (JSON.stringify(state) + JSON.stringify([...balances]) !== before) state.version += 1;
         for (const [id, coins] of balances) {
           if (coins < 0) throw new Error("Negative balance prevented");
-          const p = mem.players.get(id); if (p) p.coins = coins;
+          // Only seats present at transaction start have a known balance;
+          // a joiner added mid-transaction must not overwrite stored coins.
+          const p = stored.seats.some((s) => s.playerId === id) ? mem.players.get(id) : undefined;
+          if (p) p.coins = coins;
         }
         mem.txs.push(...txs.map((x) => ({ ...x, room: code, at: new Date().toISOString() })));
         mem.rooms.set(code, state);

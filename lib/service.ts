@@ -54,7 +54,10 @@ export async function joinRoomByCode(player: Player, code: string) {
   const clean = code.trim().toUpperCase();
   const out = await store.withRoom(clean, null, (state, balances) => {
     joinRoom(state, player.id, player.username);
-    if (!balances.has(player.id)) balances.set(player.id, 0);
+    // Joiner is not in the pre-join balances map. Never invent a 0 balance
+    // for them here: withRoom writes changed balances back to the DB, which
+    // would wipe their 10,000 welcome coins. balancesFor() below reads the
+    // real balance for the view.
     return { state, balances };
   });
   if (!out) throw new GameError("Room not found. Check the code and try again.");
