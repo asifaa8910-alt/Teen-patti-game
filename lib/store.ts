@@ -21,51 +21,21 @@ export interface Store {
     fn: (state: RoomState, balances: Balances, txs: Tx[]) => T): Promise<{ result: T; duplicate: boolean } | null>;
 }
 
-/* Database selection, in priority order:
-   (a) AWS Amplify Gen 3 backend Postgres — when the Amplify backend env is
-       present, credentials come from @aws-amplifygen3/db-js (short-lived
-       tokens minted per connection); there is no DATABASE_URL on Amplify.
-   (b) DATABASE_URL — any other Postgres (Neon, local, Vercel, ...).
-   (c) Neither — in-memory dev fallback below. */
-function isLoopbackBackendUrl(): boolean {
-  const url = process.env.AMPLIFY_BACKEND_URL;
-  if (!url) return false;
-  try {
-    const host = new URL(url).hostname;
-    return host === "localhost" || host.endsWith(".localhost") ||
-      host.startsWith("127.") || host === "::1" || host === "0.0.0.0";
-  } catch { return false; }
-}
-const useAmplifyDb = Boolean(
-  process.env.AMPLIFY_BACKEND_BRANCH_ARN ||
-  process.env.AMPLIFY_DATABASE_HOST ||
-  isLoopbackBackendUrl());
-const usePg = useAmplifyDb || Boolean(process.env.DATABASE_URL);
+/* DATABASE_URL (Neon Postgres) in production; in-memory dev fallback
+   when unset. Tables are created by ensureSchema() below — the single
+   source of the schema (no separate migration files). */
+const usePg = Boolean(process.env.DATABASE_URL);
 
 /* ---------------- Postgres implementation ---------------- */
 let poolPromise: Promise<Pool> | null = null;
 let schemaReady: Promise<void> | null = null;
 function getPool(): Promise<Pool> {
   if (!poolPromise) {
-    poolPromise = (async () => {
-      if (useAmplifyDb) {
-        // Dynamic import so local / in-memory / DATABASE_URL mode never
-        // loads the Amplify SDK (and never breaks if it is absent).
-        const { createDatabaseConnector } = await import("@aws-amplifygen3/db-js");
-        return new Pool({
-          ...(await createDatabaseConnector().pgConfig()),
-          max: 5, connectionTimeoutMillis: 5000,
-          query_timeout: 10000, statement_timeout: 10000, idleTimeoutMillis: 30000,
-        });
-      }
-      return new Pool({
-        connectionString: process.env.DATABASE_URL, max: 5,
-        connectionTimeoutMillis: 5000, // fail fast instead of hanging a request
-        query_timeout: 10000, statement_timeout: 10000, idleTimeoutMillis: 30000,
-      });
-    })();
-    // Don't cache a failed pool creation (e.g. a transient token error):
-    // the next request should retry instead of failing forever.
+    poolPromise = Promise.resolve(new Pool({
+      connectionString: process.env.DATABASE_URL, max: 5,
+      connectionTimeoutMillis: 5000, // fail fast instead of hanging a request
+      query_timeout: 10000, statement_timeout: 10000, idleTimeoutMillis: 30000,
+    }));
     poolPromise.catch(() => { poolPromise = null; });
   }
   return poolPromise;
@@ -218,10 +188,9 @@ const pgStore: Store = {
   },
 };
 
-/* ---------------- In-memory dev fallback (no Amplify DB / DATABASE_URL) ----------------
+/* ---------------- In-memory dev fallback (no DATABASE_URL) ----------------
    DEV ONLY: state lives in this process and is lost on restart / not shared
-   between serverless instances. Use Amplify Postgres or DATABASE_URL for
-   real multiplayer. */
+   between serverless instances. Set DATABASE_URL for real multiplayer. */
 interface MemDb { players: Map<string, Player>; rooms: Map<string, RoomState>; actions: Set<string>; txs: any[] }
 const g = globalThis as any;
 const mem: MemDb = g.__teenPattiMem ?? (g.__teenPattiMem = { players: new Map(), rooms: new Map(), actions: new Set(), txs: [] });
@@ -305,5 +274,3 @@ const memStore: Store = {
 };
 
 export const store: Store = usePg ? pgStore : memStore;
-export const usingPostgres = usePg;
-export const usingAmplifyDb = useAmplifyDb;

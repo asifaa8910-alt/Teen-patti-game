@@ -2,7 +2,6 @@ export const CONFIG = {
   initialCoins: 10000,
   boot: 100,
   bootOptions: [10, 20, 50, 100, 200, 500],
-  minBet: 100,
   maxChaal: 1600, // cap for the seen chaal amount
   potLimit: 20000,
   turnSeconds: 30,

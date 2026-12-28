@@ -6,7 +6,6 @@ import {
 } from "./engine.ts";
 import { CONFIG } from "./config.ts";
 
-export { GameError };
 
 function makeCode(): string {
   const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";

@@ -33,6 +33,3 @@ export async function currentSession(): Promise<{ id: string; username: string }
     return { id: payload.sub, username: String(payload.username ?? "") };
   } catch { return null; }
 }
-export async function currentPlayerId(): Promise<string | null> {
-  return (await currentSession())?.id ?? null;
-}

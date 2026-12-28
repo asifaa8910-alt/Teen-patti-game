@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { currentPlayerId, currentSession } from "./auth.ts";
+import { currentSession } from "./auth.ts";
 import { store, type Player } from "./store.ts";
 import { GameError } from "./engine.ts";
 
@@ -10,9 +10,8 @@ export function fail(err: unknown) {
   return json({ error: "Something went wrong. Please try again." }, 500);
 }
 export async function requirePlayer(): Promise<Player | null> {
-  const id = await currentPlayerId();
-  if (!id) return null;
-  return store.getPlayerById(id);
+  const session = await currentSession();
+  return session ? store.getPlayerById(session.id) : null;
 }
 export const unauthorized = () => json({ error: "Please log in first." }, 401);
 export const tooMany = (retryAfterSeconds: number) =>

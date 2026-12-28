@@ -75,26 +75,6 @@ function PlayingCard({ card, faceDown, delay = 0, small = false }: {
   );
 }
 
-/* ---------------- chip stack ---------------- */
-function Chips({ amount, label }: { amount: number; label?: string }) {
-  if (amount <= 0) return null;
-  const denoms: [number, string][] = [[1000, "black"], [500, "purple"], [100, "blue"], [50, "green"], [10, "red"]];
-  let rest = amount;
-  const chips: string[] = [];
-  for (const [value, color] of denoms) {
-    while (rest >= value && chips.length < 8) { chips.push(color); rest -= value; }
-  }
-  if (chips.length === 0) chips.push("red");
-  return (
-    <div className="chips" key={amount} title={label ?? `${fmt(amount)} coins`}>
-      <div className="chip-stack">
-        {chips.map((c, i) => <span key={i} className={`chip ${c}`} style={{ bottom: i * 4 }} />)}
-      </div>
-      <span className="chip-amount">{fmt(amount)}</span>
-    </div>
-  );
-}
-
 /* ---------------- animated logo / landing ---------------- */
 function Logo({ big = false }: { big?: boolean }) {
   return (
@@ -111,6 +91,23 @@ function Logo({ big = false }: { big?: boolean }) {
   );
 }
 
+
+/* One labelled row of mutually-exclusive choices (bots/players/boot). */
+function ChoiceRow({ label, options, value, onPick, wrap = false }: {
+  label: string; options: { value: number; text: string }[];
+  value: number; onPick: (n: number) => void; wrap?: boolean;
+}) {
+  return (<>
+    <label>{label}</label>
+    <div className={`mode-row ${wrap ? "wrap-row" : ""}`}>
+      {options.map((o) => (
+        <button key={o.value} className={`mode ${value === o.value ? "active" : ""}`}
+          onClick={() => onPick(o.value)}>{o.text}</button>
+      ))}
+    </div>
+  </>);
+}
+
 export default function Home() {
   const [phase, setPhase] = useState<Phase>("landing");
   const [me, setMe] = useState<Me | null>(null);
@@ -123,7 +120,6 @@ export default function Home() {
   const [isPublic, setIsPublic] = useState(false);
   const [boot, setBoot] = useState(100);
   const [botCount, setBotCount] = useState(3);
-  const [botBoot, setBotBoot] = useState(100);
   const [joinCode, setJoinCode] = useState("");
   const [lobby, setLobby] = useState<any>(null);
   const [room, setRoom] = useState<Room | null>(null);
@@ -284,7 +280,7 @@ export default function Home() {
     setRoom(data); setPhase("table");
   };
   const createRoom = () => guard(async () => enterRoom(await api("/api/rooms", { maxPlayers: mode, isPublic, boot })));
-  const playBots = () => guard(async () => enterRoom(await api("/api/rooms", { mode: "bots", botCount, boot: botBoot })));
+  const playBots = () => guard(async () => enterRoom(await api("/api/rooms", { mode: "bots", botCount, boot })));
   const joinRoom = (code: string) => guard(async () => enterRoom(await api("/api/rooms", { joinCode: code })));
   const act = async (type: string, payload: Record<string, unknown> = {}) => {
     const current = roomRef.current;
@@ -445,44 +441,24 @@ export default function Home() {
             <div className="card-panel play-panel bots-panel">
               <h3>🤖 Play vs Bots</h3>
               <p className="muted compact-note">Instant practice table — coins won or lost are saved.</p>
-              <label>Number of bots</label>
-              <div className="mode-row">
-                {[1, 2, 3].map((n) => (
-                  <button key={n} className={`mode ${botCount === n ? "active" : ""}`} onClick={() => setBotCount(n)}>
-                    {n} Bot{n > 1 ? "s" : ""}
-                  </button>
-                ))}
-              </div>
-              <label>Boot (coins)</label>
-              <div className="mode-row wrap-row">
-                {BOOTS.map((b) => (
-                  <button key={b} className={`mode ${botBoot === b ? "active" : ""}`} onClick={() => setBotBoot(b)}>{b}</button>
-                ))}
-              </div>
+              <ChoiceRow label="Number of bots" value={botCount} onPick={setBotCount}
+                options={[1, 2, 3].map((n) => ({ value: n, text: `${n} Bot${n > 1 ? "s" : ""}` }))} />
+              <ChoiceRow label="Boot (coins)" value={boot} onPick={setBoot} wrap
+                options={BOOTS.map((b) => ({ value: b, text: String(b) }))} />
               <button className="btn big-btn" disabled={busy} onClick={playBots}>▶ Play vs Bots</button>
             </div>
           ) : (
             <div className="card-panel play-panel">
               <h3>👥 Multiplayer with Friends</h3>
-              <label>Players</label>
-              <div className="mode-row">
-                {[2, 3, 4].map((n) => (
-                  <button key={n} className={`mode ${mode === n ? "active" : ""}`} onClick={() => setMode(n)}>
-                    {n === 2 ? "1 vs 1" : `${n} Players`}
-                  </button>
-                ))}
-              </div>
+              <ChoiceRow label="Players" value={mode} onPick={setMode}
+                options={[2, 3, 4].map((n) => ({ value: n, text: n === 2 ? "1 vs 1" : `${n} Players` }))} />
               <label>Room type</label>
               <div className="mode-row">
                 <button className={`mode ${!isPublic ? "active" : ""}`} onClick={() => setIsPublic(false)}>🔒 Private (code)</button>
                 <button className={`mode ${isPublic ? "active" : ""}`} onClick={() => setIsPublic(true)}>🌍 Public</button>
               </div>
-              <label>Boot (coins)</label>
-              <div className="mode-row wrap-row">
-                {BOOTS.map((b) => (
-                  <button key={b} className={`mode ${boot === b ? "active" : ""}`} onClick={() => setBoot(b)}>{b}</button>
-                ))}
-              </div>
+              <ChoiceRow label="Boot (coins)" value={boot} onPick={setBoot} wrap
+                options={BOOTS.map((b) => ({ value: b, text: String(b) }))} />
               <p className="muted compact-note">You are the admin: assign coins &amp; control the table.</p>
               <button className="btn big-btn" disabled={busy} onClick={createRoom}>Create room</button>
               <hr className="sep" />

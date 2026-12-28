@@ -46,7 +46,7 @@ export const roomJoinLimiter = createRateLimiter(30, 60_000);
 /** In-room actions (bet/pack/admin/...): per player. Polling GETs are NOT limited. */
 export const roomActionLimiter = createRateLimiter(60, 60_000);
 
-/** Best-effort client IP behind Vercel/Amplify proxies. */
+/** Best-effort client IP behind the Vercel proxy. */
 export function clientIp(req: Request): string {
   const forwarded = req.headers.get("x-forwarded-for");
   if (forwarded) {

@@ -7,7 +7,5 @@ out/
 *.log
 .DS_Store
 next-env.d.ts
-/.amplify/
 
 .secrets/
-/amplify.local.json
