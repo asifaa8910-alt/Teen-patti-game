@@ -1,7 +1,7 @@
 import { randomInt } from "node:crypto";
 import { buildDeck, shuffleDeck, compareHands, evaluateHand, type Card } from "./cards.ts";
 import { chaalAmount, raisedChaal, splitPot } from "./betting.ts";
-import { decideBotAction } from "./bots.ts";
+import { decideBotAction, handStrength } from "./bots.ts";
 import { CONFIG } from "./config.ts";
 
 export interface Seat {
@@ -34,6 +34,13 @@ export interface RoomState {
   roundEndedAt?: number | null;
   /** Winning hand name at showdown (null when everyone else packed). */
   winnerHand?: string | null;
+  /** Side-show request waiting for the beside player to accept/decline. */
+  pendingSideShow?: { fromId: string; toId: string; requestedAt: number; expiresAt: number } | null;
+  /** Accepted side show: beside player's cards, visible ONLY to requester. */
+  sideShowReveal?: {
+    viewerId: string; targetId: string; targetCards: Card[];
+    winnerId: string; loserId: string; at: number;
+  } | null;
 }
 export interface Tx { playerId: string; amount: number; reason: string }
 export type Balances = Map<string, number>;
@@ -50,6 +57,8 @@ export function normalizeRoom(state: RoomState): RoomState {
   state.lastActionAt ??= 0;
   state.roundEndedAt ??= null;
   state.winnerHand ??= null;
+  state.pendingSideShow ??= null;
+  state.sideShowReveal ??= null;
   for (const s of state.seats) {
     s.sittingOut ??= false;
     s.isBot ??= s.playerId.startsWith("bot:");
@@ -78,6 +87,7 @@ export function newRoom(code: string, maxPlayers: number, isPublic: boolean, hos
     message: "Waiting for players to join.", version: 1,
     mode: opts.mode ?? "multiplayer", nextBoot: null, locked: false,
     feed: [], feedSeq: 0, lastActionAt: Date.now(), roundEndedAt: null, winnerHand: null,
+    pendingSideShow: null, sideShowReveal: null,
   };
 }
 function emptySeat(playerId: string, username: string): Seat {
@@ -150,6 +160,7 @@ function dealRound(state: RoomState, balances: Balances, txs: Tx[], participants
   state.pot = 0; state.lastPot = 0; state.currentChaal = state.boot * 2;
   state.winnerIds = []; state.revealedIds = [];
   state.roundEndedAt = null; state.winnerHand = null;
+  state.pendingSideShow = null; state.sideShowReveal = null;
   const deck = shuffleDeck(buildDeck(), (max) => randomInt(max));
   let dealt = 0;
   for (const seat of state.seats) {
@@ -223,6 +234,7 @@ function settleShowdown(state: RoomState, balances: Balances, txs: Tx[], contend
     balances.set(w.playerId, (balances.get(w.playerId) ?? 0) + shares[i]);
     txs.push({ playerId: w.playerId, amount: shares[i], reason: "pot_win" });
   });
+  state.pendingSideShow = null; state.sideShowReveal = null;
   state.winnerIds = winners.map((w) => w.playerId);
   state.winnerHand = evaluateHand(best.cards).name;
   state.roundEndedAt = Date.now();
@@ -238,6 +250,7 @@ function settleLastStanding(state: RoomState, balances: Balances, txs: Tx[]): bo
   const w = active[0];
   balances.set(w.playerId, (balances.get(w.playerId) ?? 0) + state.pot);
   txs.push({ playerId: w.playerId, amount: state.pot, reason: "pot_win" });
+  state.pendingSideShow = null; state.sideShowReveal = null;
   state.winnerIds = [w.playerId]; state.revealedIds = [];
   state.winnerHand = null; state.roundEndedAt = Date.now();
   state.lastPot = state.pot; state.pot = 0;
@@ -264,10 +277,27 @@ function advanceTurn(state: RoomState, balances: Balances, txs: Tx[]): void {
   if (state.status === "playing") setDeadline(state);
 }
 
-/** Auto-pack the current player if their turn timer has expired. Returns true if it acted. */
-export function tick(state: RoomState, balances: Balances, txs: Tx[]): boolean {
+export const SIDE_SHOW_TIMEOUT_MS = 15_000;
+export const SIDE_SHOW_REVEAL_MS = 20_000;
+
+/** Time-based housekeeping: expire a pending side show (auto-decline), drop
+ *  a stale side-show reveal, auto-pack on turn timeout. While a side show
+ *  is pending the turn timer is paused (deadline reset when it resolves). */
+export function tick(state: RoomState, balances: Balances, txs: Tx[], now: number = Date.now()): boolean {
   normalizeRoom(state);
-  if (state.status !== "playing" || !state.turnDeadline || Date.now() < state.turnDeadline) return false;
+  let acted = false;
+  if (state.sideShowReveal && now >= state.sideShowReveal.at + SIDE_SHOW_REVEAL_MS) {
+    state.sideShowReveal = null; acted = true;
+  }
+  if (state.pendingSideShow && now >= state.pendingSideShow.expiresAt) {
+    const from = state.seats.find((s) => s.playerId === state.pendingSideShow!.fromId);
+    state.pendingSideShow = null;
+    pushFeed(state, `Side show request${from ? ` from ${from.username}` : ""} expired.`);
+    if (state.status === "playing") setDeadline(state);
+    acted = true;
+  }
+  if (state.pendingSideShow) return acted; // turn timer paused while waiting
+  if (state.status !== "playing" || !state.turnDeadline || now < state.turnDeadline) return acted;
   const seat = state.seats[state.turnIndex];
   if (!seat || seat.packed || seat.isBot) return false; // bots act via tickBots, never time out
   seat.packed = true;
@@ -285,6 +315,12 @@ export function tickDue(state: RoomState, now: number = Date.now()): boolean {
   if (state.status === "finished")
     return Boolean(state.roundEndedAt && now >= state.roundEndedAt + CONFIG.autoNextRoundDelayMs);
   if (state.status !== "playing") return false;
+  if (state.pendingSideShow) {
+    if (now >= state.pendingSideShow.expiresAt) return true;
+    const target = state.seats.find((s) => s.playerId === state.pendingSideShow!.toId);
+    return Boolean(target?.isBot); // bot target must answer promptly
+  }
+  if (state.sideShowReveal && now >= state.sideShowReveal.at + SIDE_SHOW_REVEAL_MS) return true;
   const seat = state.seats[state.turnIndex];
   if (!seat || seat.packed || seat.left) return false;
   if (seat.isBot) return now - (state.lastActionAt ?? 0) >= BOT_PACE_MS;
@@ -325,6 +361,15 @@ export function tickBots(state: RoomState, balances: Balances, txs: Tx[],
   const max = opts.maxActions ?? 7; // 3 bots x (see + act) + 1
   let taken = 0;
   while (taken < max && state.status === "playing") {
+    if (state.pendingSideShow) {
+      const target = state.seats.find((s) => s.playerId === state.pendingSideShow!.toId);
+      if (!target?.isBot) break; // human target answers via the prompt
+      // Bot accepts with a decent hand (pair or better), else declines.
+      const accept = handStrength(target.cards) >= 0.42;
+      applyAction(state, balances, txs, target.playerId, accept ? "sideshow_accept" : "sideshow_decline");
+      taken += 1;
+      continue;
+    }
     const seat = state.seats[state.turnIndex];
     if (!seat?.isBot || seat.packed || seat.left) break;
     if (taken === 0 && !opts.immediate && now - (state.lastActionAt ?? 0) < BOT_PACE_MS) break;
@@ -334,7 +379,7 @@ export function tickBots(state: RoomState, balances: Balances, txs: Tx[],
   return taken;
 }
 
-export type ActionType = "start" | "see" | "chaal" | "raise" | "pack" | "show" | "sideshow" | "leave";
+export type ActionType = "start" | "see" | "chaal" | "raise" | "pack" | "show" | "sideshow" | "sideshow_accept" | "sideshow_decline" | "leave";
 export function applyAction(state: RoomState, balances: Balances, txs: Tx[], playerId: string, type: ActionType): void {
   normalizeRoom(state);
   const seat = state.seats.find((s) => s.playerId === playerId && !s.left);
@@ -343,6 +388,12 @@ export function applyAction(state: RoomState, balances: Balances, txs: Tx[], pla
 
   if (type === "start") { startRound(state, balances, txs, playerId); return; }
   if (type === "leave") {
+    if (state.pendingSideShow && [state.pendingSideShow.fromId, state.pendingSideShow.toId].includes(playerId)) {
+      state.pendingSideShow = null;
+      if (state.status === "playing") setDeadline(state);
+    }
+    if (state.sideShowReveal && [state.sideShowReveal.viewerId, state.sideShowReveal.targetId].includes(playerId))
+      state.sideShowReveal = null;
     const wasTurn = state.seats[state.turnIndex]?.playerId === playerId;
     if (state.status === "playing" && !seat.packed) seat.packed = true;
     seat.left = true;
@@ -361,6 +412,43 @@ export function applyAction(state: RoomState, balances: Balances, txs: Tx[], pla
     return;
   }
   if (state.status !== "playing") throw new GameError("No round is in progress.");
+  if (type === "sideshow_accept" || type === "sideshow_decline") {
+    const pending = state.pendingSideShow;
+    if (!pending) throw new GameError("There is no side show request waiting.");
+    if (pending.toId !== playerId) throw new GameError("Only the player beside the asker can accept or decline this side show.");
+    const asker = state.seats.find((s) => s.playerId === pending.fromId);
+    state.pendingSideShow = null;
+    if (!asker || asker.packed || asker.left) {
+      pushFeed(state, "Side show cancelled.");
+      setDeadline(state);
+      return;
+    }
+    if (type === "sideshow_decline") {
+      pushFeed(state, `${seat.username} declined the side show.`);
+      setDeadline(state); // asker is still on turn, fresh timer
+      return;
+    }
+    // Accepted: asker pays the chaal, hands compared privately. Loser packs
+    // (tie: asker packs). Beside player's cards go ONLY to the asker.
+    deduct(state, balances, txs, asker, chaalAmount(state.currentChaal, true), "sideshow");
+    const cmp = compareHands(asker.cards, seat.cards);
+    const loser = cmp > 0 ? seat : asker;
+    const winner = loser === seat ? asker : seat;
+    loser.packed = true;
+    state.sideShowReveal = {
+      viewerId: asker.playerId, targetId: seat.playerId,
+      targetCards: seat.cards.map((c) => ({ ...c })),
+      winnerId: winner.playerId, loserId: loser.playerId, at: Date.now(),
+    };
+    pushFeed(state, `Side show accepted: ${loser.username} packed.`);
+    if (loser === asker) advanceTurn(state, balances, txs);
+    else if (!settleLastStanding(state, balances, txs)) setDeadline(state);
+    return;
+  }
+  if (state.pendingSideShow)
+    throw new GameError("A side show request is waiting — the beside player must accept or decline first.");
+  // Asker's next real action clears their private side-show reveal.
+  if (state.sideShowReveal?.viewerId === playerId && type !== "see") state.sideShowReveal = null;
   if (type === "see") {
     if (seat.packed) throw new GameError("You have packed this round.");
     if (!seat.seen) {
@@ -406,6 +494,8 @@ export function applyAction(state: RoomState, balances: Balances, txs: Tx[], pla
     }
     case "sideshow": {
       if (!seat.seen) throw new GameError("Side show is only for seen players. See your cards first.");
+      if (activeSeats(state).length <= 2)
+        throw new GameError("Side show needs more than two players. Use Show instead.");
       const idx = state.seats.indexOf(seat);
       let target: Seat | undefined;
       for (let step = 1; step < state.seats.length; step++) {
@@ -414,13 +504,11 @@ export function applyAction(state: RoomState, balances: Balances, txs: Tx[], pla
       }
       if (!target || target.playerId === playerId) throw new GameError("No player available for a side show.");
       if (!target.seen) throw new GameError(`${target.username} is playing blind — side show needs a seen player.`);
-      const amount = chaalAmount(state.currentChaal, true);
-      deduct(state, balances, txs, seat, amount, "sideshow");
-      const cmp = compareHands(seat.cards, target.cards);
-      const loser = cmp > 0 ? target : seat; // tie: requester packs (traditional rule)
-      loser.packed = true;
-      pushFeed(state, `Side show: ${loser.username} packed.`);
-      advanceTurn(state, balances, txs);
+      // Request only: beside player accepts/declines (15s). No coins move
+      // until accepted; turn stays with the asker meanwhile.
+      const now = Date.now();
+      state.pendingSideShow = { fromId: playerId, toId: target.playerId, requestedAt: now, expiresAt: now + SIDE_SHOW_TIMEOUT_MS };
+      pushFeed(state, `${seat.username} requested a side show from ${target.username}.`);
       break;
     }
     default:
@@ -534,6 +622,7 @@ export function applyAdminAction(state: RoomState, balances: Balances, txs: Tx[]
       state.pot = 0; state.lastPot = 0; state.status = "waiting";
       state.winnerIds = []; state.revealedIds = []; state.turnDeadline = null;
       state.roundEndedAt = null; state.winnerHand = null;
+      state.pendingSideShow = null; state.sideShowReveal = null;
       state.currentChaal = (state.nextBoot ?? state.boot) * 2;
       for (const s of state.seats) {
         s.cards = []; s.seen = false; s.packed = false; s.allIn = false; s.contribution = 0; s.sittingOut = false;
@@ -565,6 +654,10 @@ export function applyAdminAction(state: RoomState, balances: Balances, txs: Tx[]
 
 /** Safely remove a seat: mid-round they pack (their bets stay in the pot). */
 function removeSeat(state: RoomState, balances: Balances, txs: Tx[], seat: Seat, feedText: string): void {
+  if (state.pendingSideShow && [state.pendingSideShow.fromId, state.pendingSideShow.toId].includes(seat.playerId))
+    state.pendingSideShow = null;
+  if (state.sideShowReveal && [state.sideShowReveal.viewerId, state.sideShowReveal.targetId].includes(seat.playerId))
+    state.sideShowReveal = null;
   const wasTurn = state.seats[state.turnIndex]?.playerId === seat.playerId;
   if (state.status === "playing" && !seat.packed) seat.packed = true;
   seat.left = true;
@@ -590,6 +683,21 @@ export function publicView(state: RoomState, viewerId: string, balances: Balance
     nextRoundAt: state.status === "finished" && state.roundEndedAt
       ? state.roundEndedAt + CONFIG.autoNextRoundDelayMs : null,
     message: state.message, version: state.version,
+    pendingSideShow: state.pendingSideShow ? {
+      fromId: state.pendingSideShow.fromId, toId: state.pendingSideShow.toId,
+      fromUsername: state.seats.find((s) => s.playerId === state.pendingSideShow!.fromId)?.username ?? "",
+      toUsername: state.seats.find((s) => s.playerId === state.pendingSideShow!.toId)?.username ?? "",
+      expiresAt: state.pendingSideShow.expiresAt,
+    } : null,
+    // Private: beside player's cards are sent ONLY to the side-show asker.
+    sideShowReveal: state.sideShowReveal && state.sideShowReveal.viewerId === viewerId ? {
+      targetId: state.sideShowReveal.targetId,
+      targetUsername: state.seats.find((s) => s.playerId === state.sideShowReveal!.targetId)?.username ?? "",
+      targetCards: state.sideShowReveal.targetCards,
+      targetHandName: evaluateHand(state.sideShowReveal.targetCards).name,
+      winnerId: state.sideShowReveal.winnerId, loserId: state.sideShowReveal.loserId,
+      at: state.sideShowReveal.at,
+    } : null,
     feed: (state.feed ?? []).slice(-8),
     serverNow: Date.now(),
     seats: state.seats.filter((s) => !s.left || state.status === "playing").map((s) => {

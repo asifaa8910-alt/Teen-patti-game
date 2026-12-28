@@ -88,7 +88,7 @@ export async function getRoomView(player: Player, code: string) {
   return publicView(out.result.state, player.id, out.result.balances);
 }
 
-const ACTIONS: ActionType[] = ["start", "see", "chaal", "raise", "pack", "show", "sideshow", "leave"];
+const ACTIONS: ActionType[] = ["start", "see", "chaal", "raise", "pack", "show", "sideshow", "sideshow_accept", "sideshow_decline", "leave"];
 const ADMIN_ACTIONS: AdminActionType[] = [
   "admin_grant_all", "admin_grant_player", "admin_set_boot", "admin_add_bot",
   "admin_remove_bot", "admin_kick", "admin_reset_round", "admin_set_public",

@@ -14,6 +14,11 @@ interface Room {
   turnDeadline: number | null; winnerIds: string[]; winnerHand?: string | null;
   roundEndedAt?: number | null; nextRoundAt?: number | null;
   message: string; version: number;
+  pendingSideShow?: { fromId: string; toId: string; fromUsername: string; toUsername: string; expiresAt: number } | null;
+  sideShowReveal?: {
+    targetId: string; targetUsername: string; targetCards: CardT[];
+    targetHandName: string; winnerId: string; loserId: string; at: number;
+  } | null;
   feed: { id: number; text: string; at: number }[];
   serverNow: number; seats: Seat[];
 }
@@ -521,7 +526,7 @@ export default function Home() {
 
           <Accordion id="home-rules" title="📖 How to play" open={openSection === "rules"}
             onToggle={() => setOpenSection(openSection === "rules" ? null : "rules")}>
-            <p className="muted">Every player gets 3 cards. Pay the boot, play blind (half price) or see your cards and play chaal. Raise doubles, pack folds, show decides between the last two. Best hand: Trail &gt; Pure Sequence &gt; Sequence &gt; Colour &gt; Pair &gt; High Card.</p>
+            <p className="muted">Every player gets 3 cards. Pay the boot, play blind (half price) or see your cards and play chaal. Raise doubles, pack folds, show decides between the last two. Side show: the beside player can accept or decline; if accepted, only you see their cards and the loser packs. Best hand: Trail &gt; Pure Sequence &gt; Sequence &gt; Colour &gt; Pair &gt; High Card.</p>
             <button className="btn ghost" onClick={() => setShowRules(true)}>Full rules &amp; hand rankings</button>
           </Accordion>
         </div>
@@ -539,7 +544,7 @@ export default function Home() {
         <div className="modal-back" onClick={() => setShowRules(false)}>
           <div className="card-panel modal" onClick={(e) => e.stopPropagation()}>
             <h3>How to play Teen Patti</h3>
-            <p>Every player gets 3 cards. Everyone pays the <b>boot</b> into the pot. Play <b>blind</b> (half price, without seeing your cards) or <b>see</b> your cards and play <b>chaal</b> (full price). <b>Raise</b> doubles the chaal. <b>Pack</b> to fold. With two players left, ask for a <b>show</b>; with more, a seen player can ask the previous seen player for a <b>side show</b> (loser packs; on a tie the asker packs). You have 30 seconds per turn.</p>
+            <p>Every player gets 3 cards. Everyone pays the <b>boot</b> into the pot. Play <b>blind</b> (half price, without seeing your cards) or <b>see</b> your cards and play <b>chaal</b> (full price). <b>Raise</b> doubles the chaal. <b>Pack</b> to fold. With two players left, ask for a <b>show</b>; with more, a seen player can request a <b>side show</b> from the previous seen player. That player can <b>accept or decline</b> (15 seconds). If they decline, nothing happens and the asker plays on. If they accept, the asker pays the chaal, only the asker sees the beside player&apos;s cards, and the loser packs (on a tie the asker packs). You have 30 seconds per turn.</p>
             <p>The <b>table admin</b> (room creator) can assign coins to all players or one player, change the boot, add/remove bots, kick players, lock the room, reset a round with refunds, and transfer admin.</p>
             <h3>Hand rankings (highest first)</h3>
             <ol>
@@ -589,6 +594,7 @@ const MAX_BET = 1600; // seen-chaal cap, mirrors lib/config.ts maxChaal
 
 function Table({ room, me, busy, pendingAction, now, serverOffset, act, leave, copyText, inviteLink, optimistic, onRules }: any) {
   const [showAdmin, setShowAdmin] = useState(false);
+  const [dismissedRevealAt, setDismissedRevealAt] = useState(0);
   const mySeat: Seat | undefined = room.seats.find((s: Seat) => s.playerId === me.id);
   const seated = room.seats.filter((s: Seat) => !s.left);
   const activeCount = room.seats.filter((s: Seat) => !s.packed && !s.left).length;
@@ -608,6 +614,12 @@ function Table({ room, me, busy, pendingAction, now, serverOffset, act, leave, c
   const isAdmin = room.isAdmin;
   const potAmount = room.status === "finished" ? room.lastPot : room.pot;
   const actBusy = Boolean(pendingAction);
+  const pendingSS = room.pendingSideShow ?? null;
+  const ssForMe = pendingSS?.toId === me.id;
+  const ssByMe = pendingSS?.fromId === me.id;
+  const ssSeconds = pendingSS
+    ? Math.max(0, Math.ceil((pendingSS.expiresAt - (now - skew)) / 1000)) : null;
+  const reveal = room.sideShowReveal && room.sideShowReveal.at !== dismissedRevealAt ? room.sideShowReveal : null;
   const winners: Seat[] = room.seats.filter((s: Seat) => room.winnerIds.includes(s.playerId));
   const winnerCards = winners.flatMap((w) => w.cards.filter(Boolean) as { rank: number; suit: string }[]);
 
@@ -780,7 +792,15 @@ function Table({ room, me, busy, pendingAction, now, serverOffset, act, leave, c
 
       {room.status === "playing" && mySeat && !mySeat.left && (
         <div className="action-bar">
-          {mySeat.sittingOut ? (
+          {pendingSS ? (
+            <span className="muted">
+              {ssForMe
+                ? `${pendingSS.fromUsername} wants a side show with you — accept or decline above (${ssSeconds}s).`
+                : ssByMe
+                  ? `Waiting for ${pendingSS.toUsername} to accept your side show… (${ssSeconds}s)`
+                  : `${pendingSS.fromUsername} requested a side show from ${pendingSS.toUsername}… (${ssSeconds}s)`}
+            </span>
+          ) : mySeat.sittingOut ? (
             <span className="muted">You are sitting out this round (not enough coins for the boot). The next round starts automatically.</span>
           ) : myPacked ? (
             <span className="muted">You packed — watching. Next round starts automatically.</span>
@@ -821,6 +841,39 @@ function Table({ room, me, busy, pendingAction, now, serverOffset, act, leave, c
               : room.message}
           </span>
           <button className="btn ghost small" disabled={busy} onClick={leave}>Leave table</button>
+        </div>
+      )}
+
+      {pendingSS && ssForMe && (
+        <div className="modal-back sideshow-back" role="alertdialog" aria-label="Side show request">
+          <div className="card-panel modal sideshow-prompt">
+            <h3>🃏 Side show request</h3>
+            <p><b>{pendingSS.fromUsername}</b> wants a side show with you.</p>
+            <p className="muted">If you accept, only {pendingSS.fromUsername} will see your cards and the weaker hand packs. If you decline, the game continues as normal. ({ssSeconds}s left)</p>
+            <div className="controls">
+              <button className="btn big-btn" disabled={actBusy} onClick={() => act("sideshow_accept")}>✓ Accept</button>
+              <button className="btn danger big-btn" disabled={actBusy} onClick={() => act("sideshow_decline")}>✕ Decline</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {reveal && (
+        <div className="modal-back sideshow-back" role="dialog" aria-label="Side show result">
+          <div className="card-panel modal sideshow-prompt">
+            <h3>{reveal.winnerId === me.id ? "🎉 You win the side show!" : "Side show result"}</h3>
+            <p className="muted">{reveal.targetUsername}&apos;s cards (only you can see these):</p>
+            <div className="winner-cards sideshow-cards">
+              {reveal.targetCards.map((c: CardT, i: number) => <PlayingCard key={i} card={c} />)}
+            </div>
+            <p><b>{reveal.targetHandName}</b></p>
+            <p>{reveal.winnerId === me.id
+              ? `${reveal.targetUsername} packs — you stay in. Play your turn.`
+              : `${reveal.targetUsername} wins — you pack.`}</p>
+            <div className="controls">
+              <button className="btn big-btn" onClick={() => setDismissedRevealAt(reveal.at)}>Got it</button>
+            </div>
+          </div>
         </div>
       )}
 

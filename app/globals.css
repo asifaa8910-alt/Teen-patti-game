@@ -518,3 +518,10 @@ table.lb td{padding:5px 4px;font-size:14px}
 @media(min-width:641px){
   .oval-table{left:6%;right:6%;top:20%;bottom:20%}
 }
+
+/* Side show accept/decline prompt + private reveal */
+.sideshow-back{z-index:80}
+.sideshow-prompt{text-align:center;max-width:420px}
+.sideshow-prompt .controls{margin-bottom:4px}
+.sideshow-prompt .btn{flex:1;min-height:52px;font-size:17px}
+.sideshow-cards .pcard{width:56px;height:80px}
